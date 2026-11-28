@@ -4,6 +4,18 @@
   "cooldown_minutes": 30,
   "model_caps": {},
   "workers": {
+    "pi-deepseek-flash": {
+      "enabled": false,
+      "kind": "pi",
+      "model": "river/deepseek-ai/DeepSeek-V4.1-Flash",
+      "extra_args": [],
+      "cap": 6,
+      "pgrep": "[l]aunch_pi.py.*--tier pi-deepseek-flash( |$)",
+      "manifest": "pi-sessions.tsv",
+      "columns": ["label", "session_id", "epoch", "model"],
+      "quota_patterns": ["rate limit", "quota", "429", "usage limit", "insufficient credits"],
+      "cost_rank": 2
+    },
     "muse": {
       "enabled": true,
       "kind": "muse",

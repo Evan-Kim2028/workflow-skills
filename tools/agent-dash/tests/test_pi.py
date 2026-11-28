@@ -34,6 +34,10 @@ SPEC = importlib.util.spec_from_file_location("dash_sources_pi", ROOT / "dash" /
 pi = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pi)
 
+SPEC2 = importlib.util.spec_from_file_location("launch_pi", ROOT / "scripts" / "launch_pi.py")
+launch = importlib.util.module_from_spec(SPEC2)
+SPEC2.loader.exec_module(launch)
+
 SPEC3 = importlib.util.spec_from_file_location("dash_sources_process", ROOT / "dash" / "sources" / "process.py")
 process = importlib.util.module_from_spec(SPEC3)
 SPEC3.loader.exec_module(process)
@@ -137,6 +141,208 @@ class ParserTest(unittest.TestCase):
     def test_no_usage_without_a_usage_block(self):
         raw = json.dumps({"type": "message_end", "message": {"role": "assistant", "content": []}}).encode() + b"\n"
         self.assertEqual(pi.parse_stream(raw, SID), [])
+
+
+class LauncherHelperTest(unittest.TestCase):
+    def test_tier_buckets(self):
+        self.assertEqual(launch.tier_of(DEEPSEEK), "deepseek")
+        self.assertEqual(launch.tier_of(GLM), "glm")
+        self.assertEqual(launch.tier_of(DEEPSEEK_ID), "deepseek")
+        self.assertEqual(launch.tier_of(GLM_ID), "glm")
+
+    def test_label_prefix_only_when_missing(self):
+        self.assertEqual(launch.ensure_label_prefix("hi", "ws1-exec-x"), "[label: ws1-exec-x]\nhi")
+        already = "[label: ws1-exec-x]\nhi"
+        self.assertEqual(launch.ensure_label_prefix(already, "ws1-exec-x"), already)
+
+    def test_bad_label_refused_with_a_fix(self):
+        fix = launch.validate_label("hub-visuals")
+        self.assertIsNotNone(fix)
+        self.assertIn("hub", fix)
+        self.assertIsNone(launch.validate_label("ws1-plan-visuals"))
+
+    def test_quota_marks(self):
+        # Structured provider errors: a 402/429 status with a JSON error body, or Morph's text.
+        self.assertTrue(launch.quota_hit([{"error": '402: {"error":{"message":"insufficient credits"}}', "stop": "error"}]))
+        self.assertTrue(launch.quota_hit([{"error": "Rate limit exceeded", "stop": "error"}]))
+        # Bare substrings in an error line are not quota.
+        self.assertFalse(launch.quota_hit([{"error": "insufficient credits", "stop": "error"}]))
+        self.assertFalse(launch.quota_hit([{"error": "HTTP 402 payment required", "stop": "error"}]))
+        self.assertFalse(launch.quota_hit([{"error": "429 rate limit", "stop": "error"}]))
+        self.assertFalse(launch.quota_hit([{"error": "the balance is 4029 credits", "stop": "error"}]))
+        self.assertFalse(launch.quota_hit([{"error": "connection reset", "stop": "error"}]))
+
+    def test_recovered_429_is_not_quota_and_counts_as_a_retry(self):
+        # River's per-account 429 mid-run: pi emits the error message_end,
+        # agent_end willRetry, auto_retry_start, then succeeds. The run
+        # did the task, so this is a retry, not quota exhaustion.
+        message = (
+            '429: {"message":"Account request rate limit exceeded for this model",'
+            '"type":"rate_limit_error","code":"account_rate"}'
+        )
+        events = [
+            {"error": message, "stop": "error"},
+            {"error": None, "stop": "toolUse"},
+            {"error": None, "stop": "stop"},
+        ]
+        self.assertFalse(launch.quota_hit(events))
+        self.assertEqual(launch.rate_limit_retries(events), 1)
+
+    def test_unrecovered_429_is_quota(self):
+        # Last assistant message_end: nothing follows, so quota.
+        self.assertTrue(
+            launch.quota_hit([{"error": '429: {"message":"Account request rate limit exceeded","type":"rate_limit_error"}', "stop": "error"}])
+        )
+        # A 429 with no successful assistant message after it is unrecovered.
+        tail = [
+            {"error": None, "stop": "toolUse"},
+            {"error": "429: rate limit exceeded", "stop": "error"},
+        ]
+        self.assertTrue(launch.quota_hit(tail))
+        self.assertEqual(launch.rate_limit_retries(tail), 0)
+
+    def test_credit_exhaustion_is_quota_even_when_recovered(self):
+        recovered = [
+            {"error": '402: {"error":{"message":"payment required"}}', "stop": "error"},
+            {"error": None, "stop": "stop"},
+        ]
+        self.assertTrue(launch.quota_hit(recovered))
+        self.assertTrue(
+            launch.quota_hit([{"error": None, "stop": "toolUse"}, {"error": '402: {"error":{"message":"insufficient credits"}}', "stop": "error"}])
+        )
+
+    def test_clean_run_has_no_quota_and_no_retries(self):
+        events = [{"error": None, "stop": "toolUse"}, {"error": None, "stop": "stop"}]
+        self.assertFalse(launch.quota_hit(events))
+        self.assertEqual(launch.rate_limit_retries(events), 0)
+
+    def test_verdict_from_first_line(self):
+        self.assertEqual(launch.verdict_of("PASS\nall good"), "PASS")
+        self.assertEqual(launch.verdict_of("PARTIAL: x\nPASS later"), "PARTIAL")
+        self.assertEqual(launch.verdict_of("BLOCKED: no key"), "BLOCKED")
+        self.assertEqual(launch.verdict_of("nothing here"), "PARTIAL")
+
+    def test_verdict_keeps_a_review_word(self):
+        self.assertEqual(launch.verdict_of("**Verdict: REQUEST_CHANGES.** The direction is sound."), "REQUEST_CHANGES")
+        self.assertEqual(launch.verdict_of("**VERDICT: APPROVE_WITH_CHANGES**\n\nOne defect."), "APPROVE_WITH_CHANGES")
+        self.assertEqual(launch.verdict_of("APPROVE\nlooks right"), "APPROVE")
+
+    def test_parent_session_of_prefers_pad_then_env(self):
+        sid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        pad = os.path.join(os.sep, "tmp", "claude-1000", "-x", sid, "scratchpad", "pi")
+        self.assertEqual(launch.parent_session_of(pad), sid)
+        old = dict(os.environ)
+        try:
+            os.environ.pop("CLAUDE_SESSION_ID", None)
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            self.assertIsNone(launch.parent_session_of("/tmp/flat"))
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+            self.assertEqual(
+                launch.parent_session_of("/tmp/flat"),
+                "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            )
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "not-a-session"
+            self.assertIsNone(launch.parent_session_of("/tmp/flat"))
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def test_assistant_events_and_session_id(self):
+        raw = FIXTURE.read_bytes()
+        self.assertEqual(launch.session_id_of(raw), SID)
+        # The fixture's two assistant message_end events are both successes.
+        self.assertEqual([e["error"] for e in launch.assistant_events(raw)], [None, None])
+        err = json.dumps(
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "insufficient credit"}}
+        ).encode() + b"\n"
+        self.assertEqual(launch.assistant_events(err)[0]["error"], "insufficient credit")
+
+    def test_recovered_429_stream_is_not_quota_and_keeps_its_report(self):
+        # The real run shape from the 2026-10-30 streams: a message_end 429
+        # (rate_limit_error / account_rate), pi's auto-retry, then the run
+        # finishes with text. Status must read done, one retry recorded.
+        raw = b"".join(
+            json.dumps(obj).encode("utf-8") + b"\n"
+            for obj in (
+                {"type": "session", "id": SID},
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [],
+                        "stopReason": "error",
+                        "errorMessage": (
+                            '429: {"message":"Account request rate limit exceeded for this model",'
+                            '"type":"rate_limit_error","code":"account_rate"}'
+                        ),
+                    },
+                },
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "PASS\nreport body"}],
+                        "stopReason": "stop",
+                    },
+                },
+            )
+        )
+        events = launch.assistant_events(raw)
+        self.assertFalse(launch.quota_hit(events))
+        self.assertEqual(launch.rate_limit_retries(events), 1)
+        self.assertEqual(pi.final_text(raw), "PASS\nreport body")
+
+
+class LauncherQuotaMarkerTest(unittest.TestCase):
+    """launch_pi writes its quota marker per label, so runs sharing an outdir keep their own."""
+
+    def setUp(self):
+        from unittest import mock
+
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.state = root / "state"
+        self.ws = root / "ws"
+        self.ws.mkdir()
+        self.prompt = root / "prompt.md"
+        self.prompt.write_text("do the task\n", encoding="utf-8")
+        self.outdir = root / "pi"
+        patches = [
+            mock.patch.object(launch, "state_dir", return_value=self.state),
+            mock.patch.object(launch, "register_run_dir", return_value=None),
+            mock.patch.object(launch.logfilter, "start_filtered", return_value=FakeRun(0)),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_pi(self, label, quota):
+        from unittest import mock
+
+        with mock.patch.object(launch, "quota_hit", return_value=quota):
+            return launch.main([label, str(self.ws), str(self.prompt), str(self.outdir), "--model", DEEPSEEK])
+
+    def test_quota_marker_names_its_label(self):
+        self.assertEqual(self.run_pi("ws1-exec-lane-1", True), 1)
+        marker = self.outdir / "QUOTA-ws1-exec-lane-1"
+        self.assertEqual(
+            marker.read_text(encoding="utf-8"),
+            "model\t%s\nlabel\tws1-exec-lane-1\n" % DEEPSEEK,
+        )
+        self.assertFalse((self.outdir / "QUOTA").exists())
+
+    def test_two_quota_runs_in_one_outdir_keep_two_markers(self):
+        self.run_pi("ws1-exec-lane-1", True)
+        self.run_pi("ws1-exec-lane-2", True)
+        self.assertTrue((self.outdir / "QUOTA-ws1-exec-lane-1").is_file())
+        self.assertTrue((self.outdir / "QUOTA-ws1-exec-lane-2").is_file())
+
+    def test_clean_run_writes_no_marker(self):
+        self.run_pi("ws1-exec-lane-3", False)
+        self.assertEqual([p.name for p in self.outdir.glob("QUOTA*")], [])
 
 
 class SourceTest(unittest.TestCase):

@@ -363,6 +363,11 @@
       "test_label_guard_clis",
       "test_run_worker"
     ],
+    "scripts/launch_pi.py": [
+      "test_pi",
+      "test_label_guard_clis",
+      "test_run_worker"
+    ],
     "scripts/launch_grok.sh": [
       "test_ws_wave",
       "test_labels"
