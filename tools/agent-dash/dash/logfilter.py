@@ -617,14 +617,16 @@ class DetachedRun:
         return rc
 
 
-def start_filtered(argv, stream_path, *, cwd=None, stdin=None, stderr=None, env=None, warn=None, append: bool = False, detached: bool = False):
+def start_filtered(argv, stream_path, *, cwd=None, stdin=None, stderr=None, env=None, warn=None, append: bool = False, detached: bool = False, new_session: bool = False):
     """Start ``argv`` with stdout going through the filter into ``stream_path``.
 
     ``detached=True`` hands the pipe to a filter process that survives this
     process (see DetachedRun). If that process cannot start, the in-process pump
     is used instead, so the run still goes through the filter. The detached
     filter is the writer, so it is the one that batches: its own sink is a
-    ``BufferedSink`` over stdout.
+    ``BufferedSink`` over stdout. ``new_session=True`` starts the child in its
+    own session, so a launcher can kill the child's whole process group
+    without signalling itself.
     """
     raw = open(stream_path, "ab" if append else "wb")
     try:
@@ -635,6 +637,7 @@ def start_filtered(argv, stream_path, *, cwd=None, stdin=None, stderr=None, env=
             stdout=subprocess.PIPE,
             stderr=stderr,
             env=env,
+            start_new_session=new_session,
         )
     except BaseException:
         raw.close()

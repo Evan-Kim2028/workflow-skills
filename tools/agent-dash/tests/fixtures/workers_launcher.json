@@ -4,7 +4,7 @@
     "muse",
     "glm-flash",
     "codex-luna",
-    "shared-flash"
+    "pi-deepseek-flash"
   ],
   "cooldown_minutes": 30,
   "workers": {
@@ -130,14 +130,14 @@
       ],
       "cost_rank": 5
     },
-    "shared-flash": {
+    "pi-deepseek-flash": {
       "enabled": true,
-      "kind": "grok-build",
-      "model": "river/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "kind": "pi",
+      "model": "river/deepseek-ai/DeepSeek-V4.1-Flash",
       "extra_args": [],
       "cap": 5,
-      "pgrep": "[l]aunch_shared.py.*--tier shared-flash",
-      "manifest": "glm-sessions.tsv",
+      "pgrep": "[l]aunch_pi.py.*--tier pi-deepseek-flash",
+      "manifest": "pi-sessions.tsv",
       "columns": [
         "label",
         "session_id",

@@ -86,7 +86,7 @@ RUN_RULE = (
     "then end with the full final report as your last message (it is captured from stdout). "
     "A run that ends without the report is a failed run."
 )
-KINDS = ("muse", "cursor", "grok-build", "codex")
+KINDS = ("muse", "cursor", "grok-build", "pi", "codex")
 READ_LIMIT = 262144
 #: A finished report is at least this many bytes after stripping; below it
 #: the out file counts toward a quota hit in full. In a report at or above
@@ -142,6 +142,7 @@ HARNESS_BY_KIND = {
     "muse": "muse",
     "cursor": "cursor",
     "grok-build": "grok-cli",
+    "pi": "pi",
     "codex": "codex",
 }
 
@@ -819,7 +820,7 @@ def outcome(worker, out_path, err_path):
 def quota_file_hit(ctx) -> bool:
     """True when a launcher QUOTA marker names this label from this attempt.
 
-    ``launch_codex.py`` writes ``QUOTA-<label>``
+    ``launch_pi.py`` and ``launch_codex.py`` both write ``QUOTA-<label>``
     (``model`` and ``label`` lines) beside the launcher's outdir, which the
     log-pattern scan cannot see when the worker's quota error never reaches
     the report tails (an empty report with a quota marker is a quota hit,
@@ -836,6 +837,7 @@ def quota_file_hit(ctx) -> bool:
     base = Path(ctx["run_dir"])
     candidates = [
         base / f"QUOTA-{label}",
+        base / "pi" / f"QUOTA-{label}",
         base / "codex" / f"QUOTA-{label}",
     ]
     for path in candidates:
@@ -905,14 +907,46 @@ def quota_hit(worker, out_path, err_path) -> bool:
     return _text_matches(out[-REPORT_TAIL_BYTES:], patterns)
 
 
+def pi_wall_clock_args(worker, tier):
+    """``["--max-seconds", N]`` from a pi tier's ``max_seconds`` field, else ``[]``.
+
+    A missing field means the launcher default (env ``PI_MAX_SECONDS``
+    over 3600 s). A bad value is ignored with a warning on stderr: the
+    run stays bounded by the launcher default instead of failing to
+    launch or, worse, running unbounded on a silently dropped bound.
+    """
+    raw = worker.get("max_seconds")
+    if raw is None:
+        return []
+    try:
+        limit = int(str(raw).strip())
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        print(
+            f"tier {tier}: ignoring bad max_seconds {raw!r} (want a positive number of seconds)",
+            file=sys.stderr,
+        )
+        return []
+    return ["--max-seconds", str(limit)]
+
+
 def command(worker, label, workspace, prompt_file, session_id, run_dir=None, tier=None):
     """The exact argv for one worker launch.
 
-    ``codex`` runs ``launch_codex.py`` (headless
-    ``codex exec``) in the run folder itself, so the manifests source
-    finds its ``codex-sessions.tsv`` row beside ``out-<label>.md``; the
-    launcher's one summary line goes to stderr, never stdout, so the
-    report file it writes is never clobbered.
+    ``pi`` runs ``launch_pi.py`` with the run folder's ``pi/`` outdir, so a
+    pi tier launches through the one launcher every other tier uses and
+    the pi source finds its manifest, stream, and out files where it
+    already looks for them. A tier ``max_seconds`` field is forwarded as
+    ``launch_pi.py --max-seconds``; a bad value is ignored with a warning
+    and the launcher's own default still bounds the run. ``codex`` runs
+    ``launch_codex.py`` (headless ``codex exec``) in the run folder
+    itself, so the manifests source finds its ``codex-sessions.tsv`` row
+    beside ``out-<label>.md``; the launcher's one summary line goes to
+    stderr, never stdout, so the report file it writes is never clobbered.
+    (``launch_pi.py`` likewise prints its summary to stderr and the
+    worker's report text to stdout, which ``default_spawn`` captures as
+    ``out-<label>.md``.)
     """
     kind = worker.get("kind")
     model = str(worker.get("model") or "")
@@ -933,6 +967,22 @@ def command(worker, label, workspace, prompt_file, session_id, run_dir=None, tie
         ]
     if kind == "cursor":
         return [str(ROOT / "scripts" / "launch_grok.sh"), label, workspace, prompt_file, model]
+    if kind == "pi":
+        cmd = [
+            "python3",
+            str(ROOT / "scripts" / "launch_pi.py"),
+            label,
+            workspace,
+            prompt_file,
+            str(Path(run_dir or Path(prompt_file).parent) / "pi"),
+            "--model",
+            model,
+            "--tier",
+            str(tier or worker.get("tier") or ""),
+        ]
+        cmd.extend(pi_wall_clock_args(worker, tier or worker.get("tier")))
+        cmd.extend(extra)
+        return cmd
     if kind == "codex":
         return [
             "python3",
@@ -976,6 +1026,7 @@ MANIFEST_BY_KIND = {
     "muse": ("muse-sessions.tsv", ["label", "session_id", "epoch", "model"]),
     "cursor": ("cursor-sessions.tsv", ["label", "session_id", "epoch", "model"]),
     "grok-build": ("glm-sessions.tsv", ["label", "session_id", "epoch", "model"]),
+    "pi": ("pi-sessions.tsv", ["label", "session_id", "epoch", "model"]),
     "codex": ("codex-sessions.tsv", ["label", "session_id", "epoch", "model"]),
 }
 

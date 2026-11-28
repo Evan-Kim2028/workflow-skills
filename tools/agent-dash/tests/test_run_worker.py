@@ -145,7 +145,8 @@ class RunWorkerTests(unittest.TestCase):
         self.assertEqual(data["workers"]["muse"]["model"], "muse-spark-1.3-contributor")
         self.assertEqual(
             set(data["workers"]),
-            {"muse", "grok-build-47", "deepseek-flash", "glm", "glm-flash", "codex-luna"},
+            {"muse", "grok-build-47", "deepseek-flash", "glm", "glm-flash", "codex-luna",
+             "pi-deepseek-flash"},
         )
         kinds = {name: row["kind"] for name, row in data["workers"].items()}
         self.assertNotIn("cursor", kinds.values())  # retired; no tier may use it
@@ -156,14 +157,17 @@ class RunWorkerTests(unittest.TestCase):
         self.assertEqual(kinds["glm-flash"], "grok-build")
         self.assertEqual(kinds["deepseek-flash"], "grok-build")
         self.assertEqual(kinds["codex-luna"], "codex")
+        self.assertEqual(kinds["pi-deepseek-flash"], "pi")
         manifests = {name: row["manifest"] for name, row in data["workers"].items()}
         self.assertEqual(manifests["codex-luna"], "codex-sessions.tsv")
         self.assertEqual(manifests["glm"], "glm-sessions.tsv")
+        self.assertEqual(manifests["pi-deepseek-flash"], "pi-sessions.tsv")
         tiers = {name: row["pgrep"] for name, row in data["workers"].items()}
         self.assertIn("--tier codex-luna", tiers["codex-luna"])
+        self.assertIn("--tier pi-deepseek-flash", tiers["pi-deepseek-flash"])
         for name, row in data["workers"].items():
             self.assertIn("[", row["pgrep"])
-            self.assertTrue(row["enabled"], name)
+            self.assertEqual(row["enabled"], row["kind"] != "pi", name)
             self.assertIn("cap", row)
             self.assertIn("quota_patterns", row)
             self.assertIn("columns", row)
@@ -209,7 +213,7 @@ class RunWorkerTests(unittest.TestCase):
         self.assertIn("no catalog price", err.getvalue())
 
     def test_auto_skips_every_unpriced_tier_then_reports_none_available(self):
-        self._with_unpriced(["muse", "glm-flash", "codex-luna", "shared-flash"])
+        self._with_unpriced(["muse", "glm-flash", "codex-luna", "pi-deepseek-flash"])
         self.counts = {}
         launch = Launch()
         with contextlib.redirect_stderr(io.StringIO()):
@@ -270,21 +274,21 @@ class RunWorkerTests(unittest.TestCase):
         )
 
     def test_named_tier_at_its_cap_refuses_without_waiting(self):
-        self.counts = {"[l]aunch_shared.py.*--tier shared-flash": 5}
+        self.counts = {"[l]aunch_pi.py.*--tier pi-deepseek-flash": 5}
         launch = Launch()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code, line = self.go("shared-flash", launch, max_wait="540")
+            code, line = self.go("pi-deepseek-flash", launch, max_wait="540")
         self.assertEqual(code, 0)
         self.assertIn("STATUS: failed", line)
         self.assertIn("reason=none-available", line)
         self.assertEqual(launch.cmds, [])
-        self.assertIn("shared-flash is full", err.getvalue())
+        self.assertIn("pi-deepseek-flash is full", err.getvalue())
 
     def test_named_tier_below_its_cap_launches(self):
-        self.counts = {"[l]aunch_shared.py.*--tier shared-flash": 4}
+        self.counts = {"[l]aunch_pi.py.*--tier pi-deepseek-flash": 4}
         launch = Launch()
-        code, line = self.go("shared-flash", launch)
+        code, line = self.go("pi-deepseek-flash", launch)
         self.assertIn("STATUS: done", line)
         self.assertEqual(len(launch.cmds), 1)
 
@@ -293,22 +297,22 @@ class RunWorkerTests(unittest.TestCase):
         return lambda pattern: sum(1 for line in lines if re.search(pattern, line))
 
     def _shared_model_lines(self, flash, low):
-        base = "launch_shared.py ws1 /ws/prompt /out --model river/deepseek-ai/DeepSeek-V4.1-Flash-1017"
-        return [base + " --tier shared-flash"] * flash + [base + " --tier shared-flash-low"] * low
+        base = "launch_pi.py ws1 /ws/prompt /out --model river/deepseek-ai/DeepSeek-V4.1-Flash"
+        return [base + " --tier pi-deepseek-flash"] * flash + [base + " --tier pi-deepseek-flash-low"] * low
 
     def _flash_and_low(self, flash_cap=26, low_cap=20, model_caps=None):
         """Flash and low tiers on one model. Their patterns end on a word boundary, so a
         flash count does not also take the low runs."""
         workers = registry()["workers"]
-        workers["shared-flash"] = dict(
-            workers["shared-flash"], cap=flash_cap,
-            pgrep="[l]aunch_shared.py.*--tier shared-flash( |$)",
+        workers["pi-deepseek-flash"] = dict(
+            workers["pi-deepseek-flash"], cap=flash_cap,
+            pgrep="[l]aunch_pi.py.*--tier pi-deepseek-flash( |$)",
         )
-        workers["shared-flash-low"] = dict(
-            workers["shared-flash"],
-            model="river/deepseek-ai/DeepSeek-V4.1-Flash-1017:low",
+        workers["pi-deepseek-flash-low"] = dict(
+            workers["pi-deepseek-flash"],
+            model="river/deepseek-ai/DeepSeek-V4.1-Flash:low",
             cap=low_cap,
-            pgrep="[l]aunch_shared.py.*--tier shared-flash-low( |$)",
+            pgrep="[l]aunch_pi.py.*--tier pi-deepseek-flash-low( |$)",
         )
         data = registry()
         data["workers"] = workers
@@ -322,7 +326,7 @@ class RunWorkerTests(unittest.TestCase):
         self._flash_and_low()
         self.pgrep = self._process_table(self._shared_model_lines(flash=5, low=20))
         launch = Launch()
-        code, line = self.go("shared-flash", launch)
+        code, line = self.go("pi-deepseek-flash", launch)
         self.assertIn("STATUS: done", line)
         self.assertEqual(len(launch.cmds), 1)
 
@@ -330,10 +334,10 @@ class RunWorkerTests(unittest.TestCase):
         self._flash_and_low()
         self.pgrep = self._process_table(self._shared_model_lines(flash=0, low=20))
         launch = Launch()
-        code, line = self.go("shared-flash", launch)
+        code, line = self.go("pi-deepseek-flash", launch)
         self.assertIn("STATUS: done", line)
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            code, line = self.go("shared-flash-low", Launch(), label="ws1-plan-lane-2")
+            code, line = self.go("pi-deepseek-flash-low", Launch(), label="ws1-plan-lane-2")
         self.assertIn("reason=none-available", line)
         self.assertIn("its tier is at 20 of 20", err.getvalue())
 
@@ -341,26 +345,26 @@ class RunWorkerTests(unittest.TestCase):
         self._flash_and_low()
         self.pgrep = self._process_table(self._shared_model_lines(flash=6, low=20))
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            code, line = self.go("shared-flash", Launch())
-            code2, line2 = self.go("shared-flash-low", Launch(), label="ws1-plan-lane-2")
+            code, line = self.go("pi-deepseek-flash", Launch())
+            code2, line2 = self.go("pi-deepseek-flash-low", Launch(), label="ws1-plan-lane-2")
         self.assertIn("reason=none-available", line)
         self.assertIn("reason=none-available", line2)
         self.assertIn("its pool is at 26 of 26", err.getvalue())
 
     def test_model_caps_raises_the_pool(self):
         # Without model_caps the 26 live runs fill the pool; a model_caps of 40 lets flash launch.
-        self._flash_and_low(model_caps={"river/deepseek-ai/DeepSeek-V4.1-Flash-1017": 40})
+        self._flash_and_low(model_caps={"river/deepseek-ai/DeepSeek-V4.1-Flash": 40})
         self.pgrep = self._process_table(self._shared_model_lines(flash=6, low=20))
         launch = Launch()
-        code, line = self.go("shared-flash", launch)
+        code, line = self.go("pi-deepseek-flash", launch)
         self.assertIn("STATUS: done", line)
         self.assertEqual(len(launch.cmds), 1)
 
     def test_model_caps_bounds_the_pool_below_the_tier_caps(self):
-        self._flash_and_low(model_caps={"river/deepseek-ai/DeepSeek-V4.1-Flash-1017:low": 3})
+        self._flash_and_low(model_caps={"river/deepseek-ai/DeepSeek-V4.1-Flash:low": 3})
         self.pgrep = self._process_table(self._shared_model_lines(flash=2, low=1))
         with contextlib.redirect_stderr(io.StringIO()):
-            code, line = self.go("shared-flash", Launch())
+            code, line = self.go("pi-deepseek-flash", Launch())
         self.assertIn("reason=none-available", line)
 
     def test_unreadable_pgrep_refuses_the_named_tier_fail_closed(self):
@@ -371,7 +375,7 @@ class RunWorkerTests(unittest.TestCase):
         launch = Launch()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code, line = self.go("shared-flash", launch)
+            code, line = self.go("pi-deepseek-flash", launch)
         self.assertEqual(code, 0)
         self.assertIn("reason=none-available", line)
         self.assertEqual(launch.cmds, [])
@@ -397,7 +401,7 @@ class RunWorkerTests(unittest.TestCase):
         bad = sp.CompletedProcess(args=["pgrep"], returncode=2, stdout="", stderr="regex error")
         with mock.patch.object(runner.subprocess, "run", return_value=bad):
             with self.assertRaises(PgrepFailed) as caught:
-                runner.pgrep_count("[l]aunch_shared.py.*--tier shared-flash(")
+                runner.pgrep_count("[l]aunch_pi.py.*--tier pi-deepseek-flash(")
         self.assertIn("regex error", str(caught.exception))
 
     def test_pgrep_timeout_raises_instead_of_counting_zero(self):
@@ -417,11 +421,11 @@ class RunWorkerTests(unittest.TestCase):
     def test_unanchored_tier_pattern_does_not_count_its_longer_sibling(self):
         # The fixture's flash pattern has no boundary. Five low runs must not
         # fill flash's own cap of 5: the count anchors the tier name itself.
-        base = "launch_shared.py ws1 /ws/prompt /out --model river/deepseek-ai/DeepSeek-V4.1-Flash-1017"
-        lines = [base + " --tier shared-flash-low"] * 5
+        base = "launch_pi.py ws1 /ws/prompt /out --model river/deepseek-ai/DeepSeek-V4.1-Flash"
+        lines = [base + " --tier pi-deepseek-flash-low"] * 5
         self.pgrep = self._process_table(lines)
         launch = Launch()
-        code, line = self.go("shared-flash", launch)
+        code, line = self.go("pi-deepseek-flash", launch)
         self.assertIn("STATUS: done", line)
         self.assertEqual(len(launch.cmds), 1)
 
@@ -622,6 +626,65 @@ class RunWorkerTests(unittest.TestCase):
             os.waitpid(pid, os.WNOHANG)
         self.assertEqual(out.read_text(encoding="utf-8"), "PASS\n")
 
+    def test_pi_tier_launches_launch_pi_with_tier_and_records_it(self):
+        # One launcher for every tier: a pi registry tier runs launch_pi.py
+        # in the run folder's pi/ outdir and records its tier name, so the
+        # dashboard reads pi-deepseek-flash instead of the bare harness "pi".
+        self.counts = {}
+        launch = Launch()
+        code, line = self.go("pi-deepseek-flash", launch)
+        self.assertEqual(code, 0)
+        self.assertIn("STATUS: done", line)
+        self.assertIn("tier=pi-deepseek-flash", line)
+        cmd = launch.cmds[0]
+        self.assertEqual(cmd[0], "python3")
+        self.assertTrue(cmd[1].endswith("launch_pi.py"))
+        self.assertEqual(cmd[5], str(self.run_dir / "pi"))
+        self.assertEqual(cmd[cmd.index("--model") + 1], registry()["workers"]["pi-deepseek-flash"]["model"])
+        self.assertEqual(cmd[cmd.index("--tier") + 1], "pi-deepseek-flash")
+        self.assertEqual(without_scratch(launch.envs[0]), {})
+        row = (self.run_dir / "pi-sessions.tsv").read_text(encoding="utf-8").splitlines()[-1].split("\t")
+        self.assertEqual(
+            row[:4],
+            ["ws1-plan-lane-1", SID, "1700000000", registry()["workers"]["pi-deepseek-flash"]["model"]],
+        )
+        self.assertEqual(row[4], "pi-deepseek-flash")
+        self.assertEqual(row[5], "pi")
+
+    def test_pi_tier_max_seconds_forwarded_as_flag(self):
+        # A pi tier's max_seconds field becomes launch_pi.py --max-seconds,
+        # so the registry bounds that tier's wall clock.
+        reg = registry()
+        reg["workers"]["pi-deepseek-flash"]["max_seconds"] = 600
+        self.reg.write_text(json.dumps(reg))
+        self.counts = {}
+        launch = Launch()
+        code, line = self.go("pi-deepseek-flash", launch)
+        self.assertEqual(code, 0)
+        cmd = launch.cmds[0]
+        self.assertEqual(cmd[cmd.index("--max-seconds") + 1], "600")
+
+    def test_pi_tier_without_max_seconds_passes_no_flag(self):
+        # No field, no flag: the launcher default (PI_MAX_SECONDS over
+        # 3600 s) still bounds the run.
+        self.counts = {}
+        launch = Launch()
+        code, line = self.go("pi-deepseek-flash", launch)
+        self.assertEqual(code, 0)
+        self.assertNotIn("--max-seconds", launch.cmds[0])
+
+    def test_pi_tier_bad_max_seconds_passes_no_flag(self):
+        # A bad field value is ignored with a warning instead of failing
+        # the launch or running unbounded.
+        reg = registry()
+        reg["workers"]["pi-deepseek-flash"]["max_seconds"] = "soon"
+        self.reg.write_text(json.dumps(reg))
+        self.counts = {}
+        launch = Launch()
+        code, line = self.go("pi-deepseek-flash", launch)
+        self.assertEqual(code, 0)
+        self.assertNotIn("--max-seconds", launch.cmds[0])
+
     def test_codex_tier_launches_launch_codex_with_tier_and_records_it(self):
         # A codex registry tier runs launch_codex.py in the run folder
         # itself (so the manifests source finds the codex-sessions.tsv
@@ -683,39 +746,39 @@ class RunWorkerTests(unittest.TestCase):
         # A QUOTA marker older than this attempt's tier file belongs to a
         # previous attempt and never cools the relaunch.
         self.counts = {}
-        stale = self.run_dir / "codex" / "QUOTA-ws1-plan-lane-1"
+        stale = self.run_dir / "pi" / "QUOTA-ws1-plan-lane-1"
         stale.parent.mkdir(parents=True, exist_ok=True)
-        stale.write_text("model\triver/deepseek-ai/DeepSeek-V4.1-Flash-1017\nlabel\tws1-plan-lane-1\n", encoding="utf-8")
+        stale.write_text("model\triver/deepseek-ai/DeepSeek-V4.1-Flash\nlabel\tws1-plan-lane-1\n", encoding="utf-8")
         old = time.time() - 3600
         os.utime(stale, (old, old))
         launch = Launch()
-        code, line = self.go("shared-flash", launch)
+        code, line = self.go("pi-deepseek-flash", launch)
         self.assertEqual(code, 0)
         self.assertIn("STATUS: done", line)
-        self.assertIn("tier=shared-flash", line)
+        self.assertIn("tier=pi-deepseek-flash", line)
         self.assertFalse((self.state / "worker-cooldowns.json").exists())
 
-    def test_quota_marker_naming_this_label_cools_the_tier(self):
+    def test_pi_quota_marker_naming_this_label_cools_the_tier(self):
         self.counts = {}
 
         class Marked(Launch):
             def spawn(self, cmd, out_path, err_path, env=None):
                 pid = super().spawn(cmd, out_path, err_path, env)
                 Path(out_path).write_text("", encoding="utf-8")
-                (self_run_dir / "codex").mkdir(parents=True, exist_ok=True)
-                (self_run_dir / "codex" / "QUOTA-ws1-plan-lane-1").write_text(
-                    "model\triver/deepseek-ai/DeepSeek-V4.1-Flash-1017\nlabel\tws1-plan-lane-1\n",
+                (self_run_dir / "pi").mkdir(parents=True, exist_ok=True)
+                (self_run_dir / "pi" / "QUOTA-ws1-plan-lane-1").write_text(
+                    "model\triver/deepseek-ai/DeepSeek-V4.1-Flash\nlabel\tws1-plan-lane-1\n",
                     encoding="utf-8",
                 )
                 return pid
 
         self_run_dir = self.run_dir
-        code, line = self.go("shared-flash", Marked())
+        code, line = self.go("pi-deepseek-flash", Marked())
         self.assertIn("reason=quota", line)
         cooled = json.loads((self.state / "worker-cooldowns.json").read_text(encoding="utf-8"))
-        self.assertIn("shared-flash", cooled)
+        self.assertIn("pi-deepseek-flash", cooled)
 
-    def test_quota_marker_for_another_label_does_not_cool_the_tier(self):
+    def test_pi_quota_marker_for_another_label_does_not_cool_the_tier(self):
         # Runs sharing an outdir each have their own marker; a sibling's
         # marker never cools this launch.
         self.counts = {}
@@ -723,15 +786,15 @@ class RunWorkerTests(unittest.TestCase):
         class SiblingMarked(Launch):
             def spawn(self, cmd, out_path, err_path, env=None):
                 pid = super().spawn(cmd, out_path, err_path, env)
-                (self_run_dir / "codex").mkdir(parents=True, exist_ok=True)
-                (self_run_dir / "codex" / "QUOTA-ws1-plan-lane-9").write_text(
-                    "model\triver/deepseek-ai/DeepSeek-V4.1-Flash-1017\nlabel\tws1-plan-lane-9\n",
+                (self_run_dir / "pi").mkdir(parents=True, exist_ok=True)
+                (self_run_dir / "pi" / "QUOTA-ws1-plan-lane-9").write_text(
+                    "model\triver/deepseek-ai/DeepSeek-V4.1-Flash\nlabel\tws1-plan-lane-9\n",
                     encoding="utf-8",
                 )
                 return pid
 
         self_run_dir = self.run_dir
-        code, line = self.go("shared-flash", SiblingMarked())
+        code, line = self.go("pi-deepseek-flash", SiblingMarked())
         self.assertIn("STATUS: done", line)
         self.assertFalse((self.state / "worker-cooldowns.json").exists())
 
@@ -893,7 +956,7 @@ class RunWorkerTests(unittest.TestCase):
             "[m]use-bin|[m]use exec": 25,
             "-m [g]lm-5.3-flash": 5,
             "[l]aunch_codex.py.*--tier codex-luna": 3,
-            "[l]aunch_shared.py.*--tier shared-flash": 5,
+            "[l]aunch_pi.py.*--tier pi-deepseek-flash": 5,
         }
         launch = Launch()
         code, line = self.go("auto", launch)
@@ -1108,7 +1171,7 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("tier=muse", out)
         self.assertEqual(len(launch.cmds), 1)
 
-    def test_preflight_passes_for_codex_and_shared_tiers(self):
+    def test_preflight_passes_for_codex_and_pi_tiers(self):
         # gpt-6-luna and the DeepSeek V4.1 Flash pi id are priced, and the
         # codex tier carries the xhigh effort the policy requires.
         self.counts = {}
@@ -1117,10 +1180,10 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("STATUS: done", out)
         self.assertIn("tier=codex-luna", out)
         self.assertEqual(len(launch.cmds), 1)
-        code, out, _err, launch = self.launch("shared-flash", label="ws1-plan-shared")
+        code, out, _err, launch = self.launch("pi-deepseek-flash", label="ws1-plan-pi")
         self.assertEqual(code, 0)
         self.assertIn("STATUS: done", out)
-        self.assertIn("tier=shared-flash", out)
+        self.assertIn("tier=pi-deepseek-flash", out)
 
     def test_preflight_blocks_codex_policy_breach(self):
         workers = registry()["workers"]

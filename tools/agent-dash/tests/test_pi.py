@@ -12,7 +12,10 @@ os.environ["AGENT_DASH_IGNORE_LOCAL"] = "1"
 
 import builtins
 import importlib.util
+import io
 import json
+import shutil
+import subprocess
 import tempfile
 import time
 import types
@@ -33,6 +36,10 @@ from dash.models import model_key, run_model_key  # noqa: E402
 SPEC = importlib.util.spec_from_file_location("dash_sources_pi", ROOT / "dash" / "sources" / "pi.py")
 pi = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pi)
+
+SPEC2 = importlib.util.spec_from_file_location("launch_pi", ROOT / "scripts" / "launch_pi.py")
+launch = importlib.util.module_from_spec(SPEC2)
+SPEC2.loader.exec_module(launch)
 
 SPEC3 = importlib.util.spec_from_file_location("dash_sources_process", ROOT / "dash" / "sources" / "process.py")
 process = importlib.util.module_from_spec(SPEC3)
@@ -85,17 +92,39 @@ class Store:
         return self.runs.get(run_id)
 
 
+class FakeProc:
+    """A stand-in for the child ``Popen``: ``wait`` honors a timeout like the real one."""
+
+    def __init__(self, rc=0, hold_s=0.0, pid=None):
+        self.rc = rc
+        self.hold_s = hold_s
+        self.pid = pid
+
+    def wait(self, timeout=None):
+        if self.hold_s:
+            if timeout is not None and self.hold_s > timeout:
+                time.sleep(timeout)
+                raise subprocess.TimeoutExpired("pi", timeout)
+            time.sleep(self.hold_s)
+        return self.rc
+
+    def poll(self):
+        return None if self.hold_s else self.rc
+
+
 class FakeRun:
     """A stand-in for logfilter's run object: a child pid, its exit code, and a hold.
 
     ``hold_s`` is the child's lifetime: ``wait`` sleeps that long, so a guard
     watching the stream has the same window a live child would give it.
+    ``proc.wait`` takes a timeout, so the launcher's wall-clock loop runs
+    against the fake the way it runs against a live child.
     """
 
     def __init__(self, rc=0, pid=None, hold_s=0.0):
         self.rc = rc
         self.hold_s = hold_s
-        self.proc = types.SimpleNamespace(pid=pid)
+        self.proc = FakeProc(rc, hold_s, pid)
 
     def wait(self):
         if self.hold_s:
@@ -137,6 +166,362 @@ class ParserTest(unittest.TestCase):
     def test_no_usage_without_a_usage_block(self):
         raw = json.dumps({"type": "message_end", "message": {"role": "assistant", "content": []}}).encode() + b"\n"
         self.assertEqual(pi.parse_stream(raw, SID), [])
+
+
+class LauncherHelperTest(unittest.TestCase):
+    def test_tier_buckets(self):
+        self.assertEqual(launch.tier_of(DEEPSEEK), "deepseek")
+        self.assertEqual(launch.tier_of(GLM), "glm")
+        self.assertEqual(launch.tier_of(DEEPSEEK_ID), "deepseek")
+        self.assertEqual(launch.tier_of(GLM_ID), "glm")
+
+    def test_label_prefix_only_when_missing(self):
+        self.assertEqual(launch.ensure_label_prefix("hi", "ws1-exec-x"), "[label: ws1-exec-x]\nhi")
+        already = "[label: ws1-exec-x]\nhi"
+        self.assertEqual(launch.ensure_label_prefix(already, "ws1-exec-x"), already)
+
+    def test_bad_label_refused_with_a_fix(self):
+        fix = launch.validate_label("hub-visuals")
+        self.assertIsNotNone(fix)
+        self.assertIn("hub", fix)
+        self.assertIsNone(launch.validate_label("ws1-plan-visuals"))
+
+    def test_quota_marks(self):
+        # Structured provider errors: a 402/429 status with a JSON error body, or Morph's text.
+        self.assertTrue(launch.quota_hit([{"error": '402: {"error":{"message":"insufficient credits"}}', "stop": "error"}]))
+        self.assertTrue(launch.quota_hit([{"error": "Rate limit exceeded", "stop": "error"}]))
+        # Bare substrings in an error line are not quota.
+        self.assertFalse(launch.quota_hit([{"error": "insufficient credits", "stop": "error"}]))
+        self.assertFalse(launch.quota_hit([{"error": "HTTP 402 payment required", "stop": "error"}]))
+        self.assertFalse(launch.quota_hit([{"error": "429 rate limit", "stop": "error"}]))
+        self.assertFalse(launch.quota_hit([{"error": "the balance is 4029 credits", "stop": "error"}]))
+        self.assertFalse(launch.quota_hit([{"error": "connection reset", "stop": "error"}]))
+
+    def test_recovered_429_is_not_quota_and_counts_as_a_retry(self):
+        # River's per-account 429 mid-run: pi emits the error message_end,
+        # agent_end willRetry, auto_retry_start, then succeeds. The run
+        # did the task, so this is a retry, not quota exhaustion.
+        message = (
+            '429: {"message":"Account request rate limit exceeded for this model",'
+            '"type":"rate_limit_error","code":"account_rate"}'
+        )
+        events = [
+            {"error": message, "stop": "error"},
+            {"error": None, "stop": "toolUse"},
+            {"error": None, "stop": "stop"},
+        ]
+        self.assertFalse(launch.quota_hit(events))
+        self.assertEqual(launch.rate_limit_retries(events), 1)
+
+    def test_unrecovered_429_is_quota(self):
+        # Last assistant message_end: nothing follows, so quota.
+        self.assertTrue(
+            launch.quota_hit([{"error": '429: {"message":"Account request rate limit exceeded","type":"rate_limit_error"}', "stop": "error"}])
+        )
+        # A 429 with no successful assistant message after it is unrecovered.
+        tail = [
+            {"error": None, "stop": "toolUse"},
+            {"error": "429: rate limit exceeded", "stop": "error"},
+        ]
+        self.assertTrue(launch.quota_hit(tail))
+        self.assertEqual(launch.rate_limit_retries(tail), 0)
+
+    def test_credit_exhaustion_is_quota_even_when_recovered(self):
+        recovered = [
+            {"error": '402: {"error":{"message":"payment required"}}', "stop": "error"},
+            {"error": None, "stop": "stop"},
+        ]
+        self.assertTrue(launch.quota_hit(recovered))
+        self.assertTrue(
+            launch.quota_hit([{"error": None, "stop": "toolUse"}, {"error": '402: {"error":{"message":"insufficient credits"}}', "stop": "error"}])
+        )
+
+    def test_clean_run_has_no_quota_and_no_retries(self):
+        events = [{"error": None, "stop": "toolUse"}, {"error": None, "stop": "stop"}]
+        self.assertFalse(launch.quota_hit(events))
+        self.assertEqual(launch.rate_limit_retries(events), 0)
+
+    def test_verdict_from_first_line(self):
+        self.assertEqual(launch.verdict_of("PASS\nall good"), "PASS")
+        self.assertEqual(launch.verdict_of("PARTIAL: x\nPASS later"), "PARTIAL")
+        self.assertEqual(launch.verdict_of("BLOCKED: no key"), "BLOCKED")
+        self.assertEqual(launch.verdict_of("nothing here"), "PARTIAL")
+
+    def test_verdict_keeps_a_review_word(self):
+        self.assertEqual(launch.verdict_of("**Verdict: REQUEST_CHANGES.** The direction is sound."), "REQUEST_CHANGES")
+        self.assertEqual(launch.verdict_of("**VERDICT: APPROVE_WITH_CHANGES**\n\nOne defect."), "APPROVE_WITH_CHANGES")
+        self.assertEqual(launch.verdict_of("APPROVE\nlooks right"), "APPROVE")
+
+    def test_parent_session_of_prefers_pad_then_env(self):
+        sid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        pad = os.path.join(os.sep, "tmp", "claude-1000", "-x", sid, "scratchpad", "pi")
+        self.assertEqual(launch.parent_session_of(pad), sid)
+        old = dict(os.environ)
+        try:
+            os.environ.pop("CLAUDE_SESSION_ID", None)
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            self.assertIsNone(launch.parent_session_of("/tmp/flat"))
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+            self.assertEqual(
+                launch.parent_session_of("/tmp/flat"),
+                "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            )
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "not-a-session"
+            self.assertIsNone(launch.parent_session_of("/tmp/flat"))
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def test_assistant_events_and_session_id(self):
+        raw = FIXTURE.read_bytes()
+        self.assertEqual(launch.session_id_of(raw), SID)
+        # The fixture's two assistant message_end events are both successes.
+        self.assertEqual([e["error"] for e in launch.assistant_events(raw)], [None, None])
+        err = json.dumps(
+            {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": "insufficient credit"}}
+        ).encode() + b"\n"
+        self.assertEqual(launch.assistant_events(err)[0]["error"], "insufficient credit")
+
+    def test_recovered_429_stream_is_not_quota_and_keeps_its_report(self):
+        # The real run shape from the 2026-10-30 streams: a message_end 429
+        # (rate_limit_error / account_rate), pi's auto-retry, then the run
+        # finishes with text. Status must read done, one retry recorded.
+        raw = b"".join(
+            json.dumps(obj).encode("utf-8") + b"\n"
+            for obj in (
+                {"type": "session", "id": SID},
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [],
+                        "stopReason": "error",
+                        "errorMessage": (
+                            '429: {"message":"Account request rate limit exceeded for this model",'
+                            '"type":"rate_limit_error","code":"account_rate"}'
+                        ),
+                    },
+                },
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "PASS\nreport body"}],
+                        "stopReason": "stop",
+                    },
+                },
+            )
+        )
+        events = launch.assistant_events(raw)
+        self.assertFalse(launch.quota_hit(events))
+        self.assertEqual(launch.rate_limit_retries(events), 1)
+        self.assertEqual(pi.final_text(raw), "PASS\nreport body")
+
+
+class LauncherQuotaMarkerTest(unittest.TestCase):
+    """launch_pi writes its quota marker per label, so runs sharing an outdir keep their own."""
+
+    def setUp(self):
+        from unittest import mock
+
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.state = root / "state"
+        self.ws = root / "ws"
+        self.ws.mkdir()
+        self.prompt = root / "prompt.md"
+        self.prompt.write_text("do the task\n", encoding="utf-8")
+        self.outdir = root / "pi"
+        patches = [
+            mock.patch.object(launch, "state_dir", return_value=self.state),
+            mock.patch.object(launch, "register_run_dir", return_value=None),
+            mock.patch.object(launch.logfilter, "start_filtered", return_value=FakeRun(0)),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_pi(self, label, quota):
+        from unittest import mock
+
+        with mock.patch.object(launch, "quota_hit", return_value=quota):
+            return launch.main([label, str(self.ws), str(self.prompt), str(self.outdir), "--model", DEEPSEEK])
+
+    def test_quota_marker_names_its_label(self):
+        self.assertEqual(self.run_pi("ws1-exec-lane-1", True), 1)
+        marker = self.outdir / "QUOTA-ws1-exec-lane-1"
+        self.assertEqual(
+            marker.read_text(encoding="utf-8"),
+            "model\t%s\nlabel\tws1-exec-lane-1\n" % DEEPSEEK,
+        )
+        self.assertFalse((self.outdir / "QUOTA").exists())
+
+    def test_two_quota_runs_in_one_outdir_keep_two_markers(self):
+        self.run_pi("ws1-exec-lane-1", True)
+        self.run_pi("ws1-exec-lane-2", True)
+        self.assertTrue((self.outdir / "QUOTA-ws1-exec-lane-1").is_file())
+        self.assertTrue((self.outdir / "QUOTA-ws1-exec-lane-2").is_file())
+
+    def test_clean_run_writes_no_marker(self):
+        self.run_pi("ws1-exec-lane-3", False)
+        self.assertEqual([p.name for p in self.outdir.glob("QUOTA*")], [])
+
+
+def pass_stream():
+    """A two-event stream whose final assistant text opens with the PASS verdict."""
+    return b"".join(
+        json.dumps(obj).encode("utf-8") + b"\n"
+        for obj in (
+            {"type": "session", "id": SID},
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "PASS\nbuilt it\n"}],
+                    "stopReason": "stop",
+                },
+            },
+        )
+    )
+
+
+class LauncherWallClockTest(unittest.TestCase):
+    """The wall-clock bound: resolution order, the group kill, and the TIMEOUT line."""
+
+    def test_default_is_3600(self):
+        self.assertEqual(launch.max_seconds_of(None, {}), 3600)
+
+    def test_env_overrides_the_default(self):
+        self.assertEqual(launch.max_seconds_of(None, {"PI_MAX_SECONDS": "600"}), 600)
+
+    def test_flag_wins_over_env(self):
+        self.assertEqual(launch.max_seconds_of("60", {"PI_MAX_SECONDS": "600"}), 60)
+
+    def test_empty_env_is_unset(self):
+        self.assertEqual(launch.max_seconds_of(None, {"PI_MAX_SECONDS": "  "}), 3600)
+
+    def test_garbage_flag_raises(self):
+        with self.assertRaises(ValueError):
+            launch.max_seconds_of("soon", {})
+
+    def test_garbage_env_raises(self):
+        with self.assertRaises(ValueError):
+            launch.max_seconds_of(None, {"PI_MAX_SECONDS": "soon"})
+
+    def test_zero_is_not_a_bound(self):
+        with self.assertRaises(ValueError):
+            launch.max_seconds_of("0", {})
+
+    def test_wall_clock_kills_a_stuck_child_and_writes_timeout(self):
+        # A real stuck child (/bin/sleep, its own session): run_pi kills
+        # the process group past the deadline and the err log gets TIMEOUT.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        stream = tmp / "stream.ndjson"
+        err_path = tmp / "err.log"
+        with open(err_path, "w") as se:
+            rc, timed_out = launch.run_pi(
+                [shutil.which("sleep"), "31337"], stream, str(tmp), se, max_seconds=2
+            )
+        self.assertTrue(timed_out)
+        self.assertNotEqual(rc, 0)
+        err_text = err_path.read_text(encoding="utf-8")
+        self.assertIn("TIMEOUT after 2 seconds", err_text)
+        self.assertIn("killed the pi process group", err_text)
+        gone = subprocess.run(
+            ["pgrep", "-f", "[s]leep 31337"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(gone.returncode, 1, f"stuck child survived: {gone.stdout}")
+
+    def test_fast_child_never_trips_the_clock(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        stream = tmp / "stream.ndjson"
+        err_path = tmp / "err.log"
+        with open(err_path, "w") as se:
+            rc, timed_out = launch.run_pi(
+                [shutil.which("true")], stream, str(tmp), se, max_seconds=60
+            )
+        self.assertFalse(timed_out)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("TIMEOUT", err_path.read_text(encoding="utf-8"))
+
+
+class LauncherStdioTest(unittest.TestCase):
+    """Stdout is the worker's report; the launcher summary goes to stderr."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.state = root / "state"
+        self.ws = root / "ws"
+        self.ws.mkdir()
+        self.prompt = root / "prompt.md"
+        self.prompt.write_text("do the task\n", encoding="utf-8")
+        self.outdir = root / "pi"
+        patches = [
+            mock.patch.object(launch, "state_dir", return_value=self.state),
+            mock.patch.object(launch, "register_run_dir", return_value=None),
+            mock.patch.object(launch.logfilter, "start_filtered", return_value=FakeRun(0)),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_main(self, label, argv_extra=()):
+        self.outdir.mkdir(parents=True, exist_ok=True)
+        (self.outdir / f"stream-{label}.ndjson").write_bytes(pass_stream())
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            with mock.patch.object(sys, "stderr", err):
+                code = launch.main(
+                    [label, str(self.ws), str(self.prompt), str(self.outdir), *argv_extra]
+                )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_report_goes_to_stdout_and_summary_to_stderr(self):
+        # dispatch.verdict_of reads the captured stdout file, so the first
+        # line must be the verdict, not the launcher summary.
+        code, out, err = self.run_main("ws1-exec-lane-1")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "PASS\nbuilt it\n")
+        self.assertNotIn("launched pi", out)
+        self.assertIn("launched pi ws1-exec-lane-1", err)
+        self.assertIn("verdict PASS", err)
+
+    def test_stdout_first_line_is_a_dispatch_verdict(self):
+        from dash import dispatch as dispatch_mod
+
+        code, out, _ = self.run_main("ws1-exec-lane-2")
+        self.assertEqual(code, 0)
+        first = next(line for line in out.splitlines() if line.strip())
+        self.assertTrue(
+            dispatch_mod._VERDICT_RE.match(first.strip()),
+            f"stdout first line carries no verdict: {first!r}",
+        )
+
+    def test_extra_args_are_rejected_by_name(self):
+        code, out, err = self.run_main(
+            "ws1-exec-lane-3", ("--model", DEEPSEEK, "--reasoning-effort", "xhigh")
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--reasoning-effort", err)
+
+    def test_bad_max_seconds_flag_is_rejected(self):
+        code, out, err = self.run_main("ws1-exec-lane-4", ("--max-seconds", "soon"))
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--max-seconds", err)
 
 
 class SourceTest(unittest.TestCase):
