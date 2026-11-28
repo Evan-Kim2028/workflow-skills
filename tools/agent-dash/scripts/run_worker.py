@@ -907,17 +907,46 @@ def quota_hit(worker, out_path, err_path) -> bool:
     return _text_matches(out[-REPORT_TAIL_BYTES:], patterns)
 
 
+def pi_wall_clock_args(worker, tier):
+    """``["--max-seconds", N]`` from a pi tier's ``max_seconds`` field, else ``[]``.
+
+    A missing field means the launcher default (env ``PI_MAX_SECONDS``
+    over 3600 s). A bad value is ignored with a warning on stderr: the
+    run stays bounded by the launcher default instead of failing to
+    launch or, worse, running unbounded on a silently dropped bound.
+    """
+    raw = worker.get("max_seconds")
+    if raw is None:
+        return []
+    try:
+        limit = int(str(raw).strip())
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        print(
+            f"tier {tier}: ignoring bad max_seconds {raw!r} (want a positive number of seconds)",
+            file=sys.stderr,
+        )
+        return []
+    return ["--max-seconds", str(limit)]
+
+
 def command(worker, label, workspace, prompt_file, session_id, run_dir=None, tier=None):
     """The exact argv for one worker launch.
 
     ``pi`` runs ``launch_pi.py`` with the run folder's ``pi/`` outdir, so a
     pi tier launches through the one launcher every other tier uses and
     the pi source finds its manifest, stream, and out files where it
-    already looks for them. ``codex`` runs ``launch_codex.py`` (headless
-    ``codex exec``) in the run folder itself, so the manifests source
-    finds its ``codex-sessions.tsv`` row beside ``out-<label>.md``; the
-    launcher's one summary line goes to stderr, never stdout, so the
-    report file it writes is never clobbered.
+    already looks for them. A tier ``max_seconds`` field is forwarded as
+    ``launch_pi.py --max-seconds``; a bad value is ignored with a warning
+    and the launcher's own default still bounds the run. ``codex`` runs
+    ``launch_codex.py`` (headless ``codex exec``) in the run folder
+    itself, so the manifests source finds its ``codex-sessions.tsv`` row
+    beside ``out-<label>.md``; the launcher's one summary line goes to
+    stderr, never stdout, so the report file it writes is never clobbered.
+    (``launch_pi.py`` likewise prints its summary to stderr and the
+    worker's report text to stdout, which ``default_spawn`` captures as
+    ``out-<label>.md``.)
     """
     kind = worker.get("kind")
     model = str(worker.get("model") or "")
@@ -939,7 +968,7 @@ def command(worker, label, workspace, prompt_file, session_id, run_dir=None, tie
     if kind == "cursor":
         return [str(ROOT / "scripts" / "launch_grok.sh"), label, workspace, prompt_file, model]
     if kind == "pi":
-        return [
+        cmd = [
             "python3",
             str(ROOT / "scripts" / "launch_pi.py"),
             label,
@@ -950,8 +979,10 @@ def command(worker, label, workspace, prompt_file, session_id, run_dir=None, tie
             model,
             "--tier",
             str(tier or worker.get("tier") or ""),
-            *extra,
         ]
+        cmd.extend(pi_wall_clock_args(worker, tier or worker.get("tier")))
+        cmd.extend(extra)
+        return cmd
     if kind == "codex":
         return [
             "python3",

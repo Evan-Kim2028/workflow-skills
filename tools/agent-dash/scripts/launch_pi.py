@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one pi (``@mariozechner/pi-coding-agent``) headless worker.
 
-Usage: launch_pi.py <label> <workspace> <prompt_file> <outdir> [--model M] [--tier T]
+Usage: launch_pi.py <label> <workspace> <prompt_file> <outdir> [--model M] [--tier T] [--max-seconds N]
 
 Runs one labelled ``pi -p --mode json`` worker on the given model
 (default ``river/deepseek-ai/DeepSeek-V4.1-Flash``) and reports it to
@@ -34,13 +34,28 @@ Writes, in ``outdir``:
                                     message, one finish line (run id
                                     ``pi:<session>:<label>``)
 
-Quota/credit exhaustion (an ``errorMessage`` naming insufficient
-credit/quota/balance, HTTP 402, or a rate-limit 429 the run never
-recovered from) finishes ``died_early`` with verdict ``BLOCKED`` and
-writes ``QUOTA-<label>`` naming the model and label, so the lead knows
-to swap the API key. A transient 429 pi auto-retried past is not quota:
-the summary line records it as ``rate_limit_retries=<n>``. ``outdir``
-is registered in ``run-dirs.txt`` like ``run_worker.py`` does.
+Quota/credit exhaustion (an HTTP 402 with a JSON error body, or a
+rate-limit 429 the run never recovered from) finishes ``died_early``
+with verdict ``BLOCKED`` and writes ``QUOTA-<label>`` naming the model
+and label, so the lead knows to swap the API key. A transient 429 pi
+auto-retried past is not quota: the summary line records it as
+``rate_limit_retries=<n>``. ``outdir`` is registered in
+``run-dirs.txt`` like ``run_worker.py`` does.
+
+Every run is wall-clock bounded (default 3600 s, ``--max-seconds`` wins
+over ``PI_MAX_SECONDS`` wins over the default; ``run_worker.py``
+forwards the tier's ``max_seconds`` field as ``--max-seconds``). Past
+the deadline the child's process group is killed (SIGTERM, then SIGKILL
+for survivors) and a ``TIMEOUT`` line goes to the err log; the status
+is ``died_early``. The pi CLI has no turn-cap flag (checked
+``pi --help``), so the wall clock is the only bound: it also ends a
+compaction loop that never finishes a turn.
+
+Stdout is the worker's final assistant text (its first line is the
+PASS/PARTIAL/BLOCKED verdict), so the ``out-<label>.md`` file
+``run_worker.py`` captures from stdout is the real report and
+``dispatch.verdict_of`` reads the true verdict. The one-line launcher
+summary goes to stderr, like ``launch_codex.py``.
 
 The manifest's fifth cell is the tier: ``run_worker.py`` passes the
 registry tier name with ``--tier``, so the dashboard reads the tier
@@ -51,6 +66,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -68,10 +84,105 @@ from dash.sources import pi as pi_source  # noqa: E402
 from dash.sources.manifests import parent_session_from_pad  # noqa: E402
 
 DEFAULT_MODEL = "river/deepseek-ai/DeepSeek-V4.1-Flash"
+#: Wall-clock bound for a pi run when neither ``--max-seconds`` nor
+#: ``PI_MAX_SECONDS`` says otherwise. The pi CLI has no turn-cap flag,
+#: so this deadline is the only bound on a looping or compacting run.
+DEFAULT_MAX_SECONDS = 3600
+#: Env override for the wall-clock bound. ``--max-seconds`` wins over it.
+PI_MAX_SECONDS_ENV = "PI_MAX_SECONDS"
+#: Grace between the SIGTERM and the SIGKILL of an over-deadline group.
+_KILL_GRACE_S = 5.0
 BRIEF_MESSAGE = (
     "Do the task described in the Task brief in your system prompt. Your final message is the report."
 )
-USAGE = "usage: launch_pi.py <label> <workspace> <prompt_file> <outdir> [--model M] [--tier T]"
+USAGE = "usage: launch_pi.py <label> <workspace> <prompt_file> <outdir> [--model M] [--tier T] [--max-seconds N]"
+
+
+def _positive_seconds(raw, source: str) -> int:
+    """Whole positive seconds from a ``--max-seconds`` or env value, else ValueError."""
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{source} {raw!r} is not a number of seconds")
+    if value <= 0:
+        raise ValueError(f"{source} {raw!r} is not a positive number of seconds")
+    return value
+
+
+def max_seconds_of(flag_value=None, environ=None) -> int:
+    """Wall-clock budget for one run: ``--max-seconds``, else ``PI_MAX_SECONDS``, else 3600.
+
+    Garbage in the flag or the env raises ValueError naming the source;
+    an empty env value is the same as unset.
+    """
+    if flag_value is not None:
+        return _positive_seconds(flag_value, "--max-seconds")
+    env = (environ if environ is not None else os.environ).get(PI_MAX_SECONDS_ENV, "")
+    if (env or "").strip():
+        return _positive_seconds(env.strip(), PI_MAX_SECONDS_ENV)
+    return DEFAULT_MAX_SECONDS
+
+
+def kill_process_group(pid, se, max_seconds) -> bool:
+    """SIGTERM the child's process group, SIGKILL what survives; every step is a ``TIMEOUT`` line on ``se``.
+
+    Returns True when the group is confirmed gone. The child must be a
+    group leader (``run_pi`` starts it with ``new_session=True``), so this
+    never signals the launcher itself. The detached filter lives in its
+    own session and survives to flush the stream.
+    """
+    try:
+        pgid = os.getpgid(pid)
+    except (OSError, TypeError) as exc:
+        se.write(
+            f"TIMEOUT after {max_seconds} seconds: "
+            f"no process group for pid {pid} ({exc}); assuming it already exited\n"
+        )
+        se.flush()
+        return False
+    se.write(f"TIMEOUT after {max_seconds} seconds: sent SIGTERM to process group {pgid}\n")
+    se.flush()
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError as exc:
+        se.write(f"TIMEOUT after {max_seconds} seconds: SIGTERM to process group {pgid} failed ({exc})\n")
+        se.flush()
+        return False
+    deadline = time.monotonic() + _KILL_GRACE_S
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            se.write(f"TIMEOUT after {max_seconds} seconds: killed the pi process group\n")
+            se.flush()
+            return True
+        time.sleep(0.2)
+    se.write(
+        f"TIMEOUT after {max_seconds} seconds: "
+        f"process group {pgid} survived SIGTERM; sent SIGKILL\n"
+    )
+    se.flush()
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError as exc:
+        se.write(f"TIMEOUT after {max_seconds} seconds: SIGKILL to process group {pgid} failed ({exc})\n")
+        se.flush()
+        return False
+    deadline = time.monotonic() + _KILL_GRACE_S
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            se.write(f"TIMEOUT after {max_seconds} seconds: killed the pi process group\n")
+            se.flush()
+            return True
+        time.sleep(0.2)
+    se.write(
+        f"TIMEOUT after {max_seconds} seconds: "
+        f"process group {pgid} still present after SIGKILL\n"
+    )
+    se.flush()
+    return False
 
 _UUID = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -150,8 +261,9 @@ def _recovered(events: list[dict], index: int) -> bool:
 def quota_hit(events) -> bool:
     """Quota/credit exhaustion from the ordered assistant message_end events.
 
-    Credit exhaustion (HTTP 402, insufficient credit/quota/balance,
-    payment required) is an immediate quota hit. A rate-limit 429 counts
+    Credit exhaustion is an HTTP 402 with a JSON error body: an immediate
+    quota hit, even when a later message recovered. A rate-limit 429 (with
+    a JSON error body, or Morph's ``rate limit exceeded`` text) counts
     only when the run never recovered: it is the last assistant
     message_end, or no successful assistant message_end follows it, which
     is the empty-final-text case. pi auto-retries a transient 429 and
@@ -378,8 +490,14 @@ def build_argv(label, workspace, prompt_file, outdir, model, extension=None):
     ]
 
 
-def run_pi(argv, stream, workspace, se):
-    """Run one pi command through the base64 filter into ``stream``; return its exit code."""
+def run_pi(argv, stream, workspace, se, max_seconds=DEFAULT_MAX_SECONDS):
+    """Run one pi command through the base64 filter into ``stream``.
+
+    Returns ``(exit code, timed_out)``. Past ``max_seconds`` the child's
+    process group is killed and a ``TIMEOUT`` line goes to ``se``; the
+    exit code is then whatever ``wait`` reaped. The child starts in its
+    own session, so the kill never signals the launcher itself.
+    """
     run = logfilter.start_filtered(
         argv,
         stream,
@@ -388,15 +506,30 @@ def run_pi(argv, stream, workspace, se):
         stdin=subprocess.DEVNULL,
         warn=logfilter.warn_to(se),
         detached=True,
+        new_session=True,
     )
-    return run.wait()
+    proc = run.proc
+    deadline = time.monotonic() + max_seconds
+    timed_out = False
+    while True:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            break
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                kill_process_group(proc.pid, se, max_seconds)
+                timed_out = True
+                break
+    rc = run.wait()
+    return rc, timed_out
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     model = DEFAULT_MODEL
     tier = None
-    for flag in ("--model", "--tier"):
+    max_seconds_flag = None
+    for flag in ("--model", "--tier", "--max-seconds"):
         if flag not in argv:
             continue
         at = argv.index(flag)
@@ -405,13 +538,27 @@ def main(argv=None):
             return 2
         if flag == "--model":
             model = argv[at + 1]
-        else:
+        elif flag == "--tier":
             tier = argv[at + 1].strip() or None
+        else:
+            max_seconds_flag = argv[at + 1]
         del argv[at : at + 2]
     if len(argv) != 4:
-        print(USAGE, file=sys.stderr)
+        if len(argv) > 4:
+            print(
+                f"unsupported extra args: {' '.join(argv[4:])}; "
+                "launch_pi.py takes only --model, --tier and --max-seconds",
+                file=sys.stderr,
+            )
+        else:
+            print(USAGE, file=sys.stderr)
         return 2
     label, workspace, prompt_file, outdir = argv
+    try:
+        max_seconds = max_seconds_of(max_seconds_flag)
+    except ValueError as exc:
+        print(f"bad wall-clock bound: {exc}", file=sys.stderr)
+        return 2
     tier = tier or tier_of(model)
     fix = validate_label(label)
     if fix is not None:
@@ -436,14 +583,16 @@ def main(argv=None):
     run_id = f"running/{label}"
     (out / run_id).write_text(f"{os.getpid()}\t{model}", encoding="utf-8")
     rc = 0
+    timed_out = False
     with open(err, "a") as se:
         se.write(f"--- pi launch label {label} model {model} at {started}\n")
         se.flush()
-        rc = run_pi(
+        rc, timed_out = run_pi(
             build_argv(label, workspace, local_prompt, out, model),
             stream,
             workspace,
             se,
+            max_seconds,
         )
     try:
         os.unlink(out / run_id)
@@ -471,7 +620,7 @@ def main(argv=None):
         verdict, status = "BLOCKED", "died_early"
     else:
         verdict = verdict_of(text)
-        status = "done" if rc == 0 and text.strip() else "died_early"
+        status = "done" if rc == 0 and text.strip() and not timed_out else "died_early"
 
     parent = parent_session_of(out)
     lines = [
@@ -507,10 +656,15 @@ def main(argv=None):
         }
     )
     report_lines(state_dir(), lines)
-    print(
+    summary = (
         f"launched pi {label} model {model} status {status} verdict {verdict}"
         f" rate_limit_retries={retries}"
     )
+    if timed_out:
+        summary += f" timeout_after_s={max_seconds}"
+    print(summary, file=sys.stderr)
+    if text.strip():
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
     return 0 if status == "done" and rc == 0 else 1
 
 

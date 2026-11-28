@@ -651,6 +651,40 @@ class RunWorkerTests(unittest.TestCase):
         self.assertEqual(row[4], "pi-deepseek-flash")
         self.assertEqual(row[5], "pi")
 
+    def test_pi_tier_max_seconds_forwarded_as_flag(self):
+        # A pi tier's max_seconds field becomes launch_pi.py --max-seconds,
+        # so the registry bounds that tier's wall clock.
+        reg = registry()
+        reg["workers"]["pi-deepseek-flash"]["max_seconds"] = 600
+        self.reg.write_text(json.dumps(reg))
+        self.counts = {}
+        launch = Launch()
+        code, line = self.go("pi-deepseek-flash", launch)
+        self.assertEqual(code, 0)
+        cmd = launch.cmds[0]
+        self.assertEqual(cmd[cmd.index("--max-seconds") + 1], "600")
+
+    def test_pi_tier_without_max_seconds_passes_no_flag(self):
+        # No field, no flag: the launcher default (PI_MAX_SECONDS over
+        # 3600 s) still bounds the run.
+        self.counts = {}
+        launch = Launch()
+        code, line = self.go("pi-deepseek-flash", launch)
+        self.assertEqual(code, 0)
+        self.assertNotIn("--max-seconds", launch.cmds[0])
+
+    def test_pi_tier_bad_max_seconds_passes_no_flag(self):
+        # A bad field value is ignored with a warning instead of failing
+        # the launch or running unbounded.
+        reg = registry()
+        reg["workers"]["pi-deepseek-flash"]["max_seconds"] = "soon"
+        self.reg.write_text(json.dumps(reg))
+        self.counts = {}
+        launch = Launch()
+        code, line = self.go("pi-deepseek-flash", launch)
+        self.assertEqual(code, 0)
+        self.assertNotIn("--max-seconds", launch.cmds[0])
+
     def test_codex_tier_launches_launch_codex_with_tier_and_records_it(self):
         # A codex registry tier runs launch_codex.py in the run folder
         # itself (so the manifests source finds the codex-sessions.tsv

@@ -12,7 +12,10 @@ os.environ["AGENT_DASH_IGNORE_LOCAL"] = "1"
 
 import builtins
 import importlib.util
+import io
 import json
+import shutil
+import subprocess
 import tempfile
 import time
 import types
@@ -89,17 +92,39 @@ class Store:
         return self.runs.get(run_id)
 
 
+class FakeProc:
+    """A stand-in for the child ``Popen``: ``wait`` honors a timeout like the real one."""
+
+    def __init__(self, rc=0, hold_s=0.0, pid=None):
+        self.rc = rc
+        self.hold_s = hold_s
+        self.pid = pid
+
+    def wait(self, timeout=None):
+        if self.hold_s:
+            if timeout is not None and self.hold_s > timeout:
+                time.sleep(timeout)
+                raise subprocess.TimeoutExpired("pi", timeout)
+            time.sleep(self.hold_s)
+        return self.rc
+
+    def poll(self):
+        return None if self.hold_s else self.rc
+
+
 class FakeRun:
     """A stand-in for logfilter's run object: a child pid, its exit code, and a hold.
 
     ``hold_s`` is the child's lifetime: ``wait`` sleeps that long, so a guard
     watching the stream has the same window a live child would give it.
+    ``proc.wait`` takes a timeout, so the launcher's wall-clock loop runs
+    against the fake the way it runs against a live child.
     """
 
     def __init__(self, rc=0, pid=None, hold_s=0.0):
         self.rc = rc
         self.hold_s = hold_s
-        self.proc = types.SimpleNamespace(pid=pid)
+        self.proc = FakeProc(rc, hold_s, pid)
 
     def wait(self):
         if self.hold_s:
@@ -343,6 +368,160 @@ class LauncherQuotaMarkerTest(unittest.TestCase):
     def test_clean_run_writes_no_marker(self):
         self.run_pi("ws1-exec-lane-3", False)
         self.assertEqual([p.name for p in self.outdir.glob("QUOTA*")], [])
+
+
+def pass_stream():
+    """A two-event stream whose final assistant text opens with the PASS verdict."""
+    return b"".join(
+        json.dumps(obj).encode("utf-8") + b"\n"
+        for obj in (
+            {"type": "session", "id": SID},
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "PASS\nbuilt it\n"}],
+                    "stopReason": "stop",
+                },
+            },
+        )
+    )
+
+
+class LauncherWallClockTest(unittest.TestCase):
+    """The wall-clock bound: resolution order, the group kill, and the TIMEOUT line."""
+
+    def test_default_is_3600(self):
+        self.assertEqual(launch.max_seconds_of(None, {}), 3600)
+
+    def test_env_overrides_the_default(self):
+        self.assertEqual(launch.max_seconds_of(None, {"PI_MAX_SECONDS": "600"}), 600)
+
+    def test_flag_wins_over_env(self):
+        self.assertEqual(launch.max_seconds_of("60", {"PI_MAX_SECONDS": "600"}), 60)
+
+    def test_empty_env_is_unset(self):
+        self.assertEqual(launch.max_seconds_of(None, {"PI_MAX_SECONDS": "  "}), 3600)
+
+    def test_garbage_flag_raises(self):
+        with self.assertRaises(ValueError):
+            launch.max_seconds_of("soon", {})
+
+    def test_garbage_env_raises(self):
+        with self.assertRaises(ValueError):
+            launch.max_seconds_of(None, {"PI_MAX_SECONDS": "soon"})
+
+    def test_zero_is_not_a_bound(self):
+        with self.assertRaises(ValueError):
+            launch.max_seconds_of("0", {})
+
+    def test_wall_clock_kills_a_stuck_child_and_writes_timeout(self):
+        # A real stuck child (/bin/sleep, its own session): run_pi kills
+        # the process group past the deadline and the err log gets TIMEOUT.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        stream = tmp / "stream.ndjson"
+        err_path = tmp / "err.log"
+        with open(err_path, "w") as se:
+            rc, timed_out = launch.run_pi(
+                [shutil.which("sleep"), "31337"], stream, str(tmp), se, max_seconds=2
+            )
+        self.assertTrue(timed_out)
+        self.assertNotEqual(rc, 0)
+        err_text = err_path.read_text(encoding="utf-8")
+        self.assertIn("TIMEOUT after 2 seconds", err_text)
+        self.assertIn("killed the pi process group", err_text)
+        gone = subprocess.run(
+            ["pgrep", "-f", "[s]leep 31337"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(gone.returncode, 1, f"stuck child survived: {gone.stdout}")
+
+    def test_fast_child_never_trips_the_clock(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        stream = tmp / "stream.ndjson"
+        err_path = tmp / "err.log"
+        with open(err_path, "w") as se:
+            rc, timed_out = launch.run_pi(
+                [shutil.which("true")], stream, str(tmp), se, max_seconds=60
+            )
+        self.assertFalse(timed_out)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("TIMEOUT", err_path.read_text(encoding="utf-8"))
+
+
+class LauncherStdioTest(unittest.TestCase):
+    """Stdout is the worker's report; the launcher summary goes to stderr."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.state = root / "state"
+        self.ws = root / "ws"
+        self.ws.mkdir()
+        self.prompt = root / "prompt.md"
+        self.prompt.write_text("do the task\n", encoding="utf-8")
+        self.outdir = root / "pi"
+        patches = [
+            mock.patch.object(launch, "state_dir", return_value=self.state),
+            mock.patch.object(launch, "register_run_dir", return_value=None),
+            mock.patch.object(launch.logfilter, "start_filtered", return_value=FakeRun(0)),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_main(self, label, argv_extra=()):
+        self.outdir.mkdir(parents=True, exist_ok=True)
+        (self.outdir / f"stream-{label}.ndjson").write_bytes(pass_stream())
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            with mock.patch.object(sys, "stderr", err):
+                code = launch.main(
+                    [label, str(self.ws), str(self.prompt), str(self.outdir), *argv_extra]
+                )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_report_goes_to_stdout_and_summary_to_stderr(self):
+        # dispatch.verdict_of reads the captured stdout file, so the first
+        # line must be the verdict, not the launcher summary.
+        code, out, err = self.run_main("ws1-exec-lane-1")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "PASS\nbuilt it\n")
+        self.assertNotIn("launched pi", out)
+        self.assertIn("launched pi ws1-exec-lane-1", err)
+        self.assertIn("verdict PASS", err)
+
+    def test_stdout_first_line_is_a_dispatch_verdict(self):
+        from dash import dispatch as dispatch_mod
+
+        code, out, _ = self.run_main("ws1-exec-lane-2")
+        self.assertEqual(code, 0)
+        first = next(line for line in out.splitlines() if line.strip())
+        self.assertTrue(
+            dispatch_mod._VERDICT_RE.match(first.strip()),
+            f"stdout first line carries no verdict: {first!r}",
+        )
+
+    def test_extra_args_are_rejected_by_name(self):
+        code, out, err = self.run_main(
+            "ws1-exec-lane-3", ("--model", DEEPSEEK, "--reasoning-effort", "xhigh")
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--reasoning-effort", err)
+
+    def test_bad_max_seconds_flag_is_rejected(self):
+        code, out, err = self.run_main("ws1-exec-lane-4", ("--max-seconds", "soon"))
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--max-seconds", err)
 
 
 class SourceTest(unittest.TestCase):
