@@ -1,6 +1,6 @@
 # workflow-skills
 
-An open-source, agent-first Linear that runs on your own machine. Agents plan, label and move their own work through workstreams, tasks and gates, and one local dashboard shows what is planned, running and done, and what it costs.
+An open-source, agent-first Linear with no server or database to host: workstreams, tasks and decisions are plain files on your laptop, and the agents edit them directly. Plans carry gates and dependencies, every agent run is tied to a task with its token cost, and one local dashboard shows what is planned, running, done and what it cost.
 
 <img src="docs/img/dashboard-flow.svg" width="900" alt="Flow from agents through collectors to the store and dashboard, plus six steps for scoping work so it can be tracked">
 
