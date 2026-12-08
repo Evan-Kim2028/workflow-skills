@@ -31,6 +31,13 @@ clears itself without waiting a day. The run says so in its output.
 Dry-run by default. ``--daily-maintenance`` additionally prunes the uv
 cache, at most once per 24h, tracked in ``janitor_state.json`` under
 the state dir. Stdlib only.
+
+``--discover <root>`` (repeatable) runs the same sweep once per
+repository found under the root(s): every git main checkout up to
+depth 2 below a root that has at least one linked worktree. A repo
+with no GitHub remote, or where ``gh`` fails, still sweeps: its
+merged-PR lookup reads as none and the ancestor and purge-age rules
+decide on local evidence alone.
 """
 
 from __future__ import annotations
@@ -48,10 +55,11 @@ from dash import dataroot, errors, worktrees
 
 JANITOR_USAGE = """agent-dash worktrees janitor
 
-  python3 agent_dash.py worktrees janitor --repo <path> [--apply]
-      [--min-age 4h] [--purge-age <dur>] [--artifact-age 24h]
+  python3 agent_dash.py worktrees janitor (--repo <path> | --discover <root>) [--apply]
+      [--min-age 2h] [--purge-age <dur>] [--artifact-age 24h]
       [--pressure-pct 12] [--pressure-age 6h] [--skip <path-or-branch>]
       [--daily-maintenance] [--apply-cooldown <dur>] [--state-file <path>] [--json]
+      (--discover may repeat; --repo may combine with it)
 
 Sizes in the report are apparent (`du`-style): a folder that shares blocks
 with a copy-on-write clone or a hardlink reports its full size while the
@@ -74,9 +82,17 @@ with a live process inside it is never touched, and nothing git tracks
 is ever deleted. --skip takes a path or a branch name; skipping either
 keeps the worktree and its artifacts. --apply-cooldown <dur> turns an
 --apply run into a dry run when the previous --apply run on that
-checkout is younger than <dur>; the scheduled launchd job passes 1h so
-a run right after load cannot delete a second time. --daily-maintenance
+checkout is younger than <dur>; the scheduled launchd job passes 1h,
+matching its hourly interval, so a run right after load cannot delete
+a second time. --daily-maintenance
 adds `uv cache prune`, at most once per 24h.
+
+--discover <root> repeats the sweep for every git main checkout found
+under <root> up to depth 2 that has at least one linked worktree, with
+the same flags per repo. Repositories without a GitHub remote, or
+where `gh` fails, still sweep: the merged-PR lookup reads as none and
+the ancestor and purge-age rules apply. In --json mode the discover
+run emits one object with a `repos` list holding each repo payload.
 """
 
 ARTIFACT_DIRS = (
@@ -91,7 +107,8 @@ ARTIFACT_DIRS = (
 IGNORED_ONLY_DIRS = ("dist", "build")
 ALL_ARTIFACT_NAMES = frozenset(ARTIFACT_DIRS + IGNORED_ONLY_DIRS)
 
-DEFAULT_MIN_AGE_S = 4 * 3600.0
+DEFAULT_MIN_AGE_S = 2 * 3600.0
+DISCOVER_MAX_DEPTH = 2
 DEFAULT_ARTIFACT_AGE_S = 24 * 3600.0
 DEFAULT_PRESSURE_PCT = 12.0
 DEFAULT_PRESSURE_AGE_S = 6 * 3600.0
@@ -463,13 +480,52 @@ def _parse_pct(raw: str) -> float | None:
     return value
 
 
+def _dirs_upto(root: Path, max_depth: int):
+    """Yield ``root`` and real subdirectories down to ``max_depth`` below it."""
+    yield root
+    if max_depth <= 0:
+        return
+    try:
+        entries = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name == ".git" or entry.is_symlink() or not entry.is_dir():
+            continue
+        yield from _dirs_upto(entry, max_depth - 1)
+
+
+def discover_repos(roots: list[str]) -> list[str]:
+    """Main checkouts under ``roots`` (depth <= 2) with a linked worktree.
+
+    A candidate must hold a ``.git`` directory (a linked worktree holds a
+    ``.git`` file instead), resolve as its own toplevel, and list at
+    least one worktree besides itself. Overlapping roots dedupe by real
+    path; the result is sorted. Missing roots yield nothing.
+    """
+    found: dict[str, str] = {}
+    for raw in roots:
+        root = Path(os.path.expanduser(str(raw)))
+        for candidate in _dirs_upto(root, DISCOVER_MAX_DEPTH):
+            key = os.path.realpath(str(candidate))
+            if key in found or not (candidate / ".git").is_dir():
+                continue
+            if worktrees.toplevel_of(candidate) != key:
+                continue
+            if len(worktrees.list_worktrees(candidate)) < 2:
+                continue
+            found[key] = key
+    return [found[key] for key in sorted(found)]
+
+
 def cmd_janitor(argv: list[str]) -> int:
     """Dispatch ``worktrees janitor``. Dry-run unless ``--apply`` is given."""
     repo: str | None = None
+    discovers: list[str] = []
     apply = False
     json_mode = False
     daily = False
-    min_age_raw = "4h"
+    min_age_raw = "2h"
     purge_age_raw = ""
     artifact_age_raw = "24h"
     pressure_age_raw = "6h"
@@ -492,6 +548,9 @@ def cmd_janitor(argv: list[str]) -> int:
             index += 1
         elif token == "--repo" and index + 1 < len(args):
             repo = args[index + 1]
+            index += 2
+        elif token == "--discover" and index + 1 < len(args):
+            discovers.append(args[index + 1])
             index += 2
         elif token == "--skip" and index + 1 < len(args):
             skips.add(args[index + 1])
@@ -521,9 +580,9 @@ def cmd_janitor(argv: list[str]) -> int:
         else:
             print(JANITOR_USAGE, end="", file=sys.stderr)
             return errors.USAGE
-    if repo is None:
+    if repo is None and not discovers:
         print(
-            "worktrees janitor needs --repo <path>. Run: "
+            "worktrees janitor needs --repo <path> or --discover <root>. Run: "
             "python3 agent_dash.py worktrees janitor --repo <path>",
             file=sys.stderr,
         )
@@ -560,16 +619,91 @@ def cmd_janitor(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return errors.USAGE
-    top = worktrees.toplevel_of(repo)
-    if top is None:
-        print(
-            "repo not found: " + str(repo) + ". Run: "
-            "python3 agent_dash.py worktrees janitor --repo <path>",
-            file=sys.stderr,
-        )
-        return errors.NOT_FOUND
     now = time.time()
     state_target = state_file or str(default_state_file())
+    sweep = dict(
+        apply=apply, json_mode=json_mode, daily=daily, min_age_s=min_age_s,
+        purge_age_s=purge_age_s, artifact_age_s=artifact_age_s,
+        pressure_age_s=pressure_age_s, pressure_pct=pressure_pct,
+        cooldown_s=cooldown_s, state_target=state_target, skips=skips, now=now,
+    )
+    targets = _janitor_targets(repo, discovers)
+    if not discovers and len(targets) == 1:
+        top = worktrees.toplevel_of(targets[0])
+        if top is None:
+            print(
+                "repo not found: " + str(targets[0]) + ". Run: "
+                "python3 agent_dash.py worktrees janitor --repo <path>",
+                file=sys.stderr,
+            )
+            return errors.NOT_FOUND
+        payload, lines = _janitor_sweep(top, **sweep)
+        if json_mode:
+            errors.emit_json(payload)
+        else:
+            print("\n".join(lines))
+        return errors.OK
+    payloads: list[dict] = []
+    overall = errors.OK
+    for target in targets:
+        top = worktrees.toplevel_of(target)
+        if top is None:
+            payloads.append({"repo": target, "error": "repo not found"})
+            if not json_mode:
+                print("== " + str(target))
+                print("repo not found: " + str(target))
+            if overall == errors.OK:
+                overall = errors.NOT_FOUND
+            continue
+        payload, lines = _janitor_sweep(top, **sweep)
+        payloads.append(payload)
+        if not json_mode:
+            print("== " + top)
+            print("\n".join(lines))
+    if json_mode:
+        errors.emit_json({
+            "discover": [os.path.realpath(os.path.expanduser(r)) for r in discovers],
+            "repos": payloads,
+            "counts": _sum_counts(payloads),
+        })
+    elif not targets:
+        print("no repositories with linked worktrees found under " + ", ".join(discovers))
+    return overall
+
+
+def _janitor_targets(repo: str | None, discovers: list[str]) -> list[str]:
+    """--repo (when given) plus discovered repos, deduped by real path."""
+    targets: list[str] = []
+    seen: set[str] = set()
+    for candidate in ([repo] if repo else []) + discover_repos(discovers):
+        key = os.path.realpath(os.path.expanduser(str(candidate)))
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append(candidate)
+    return targets
+
+
+def _sum_counts(payloads: list[dict]) -> dict:
+    """Summed sweep counts; a key stays None when any repo left it unknown."""
+    totals: dict = {"reaped": 0, "artifacts": 0, "worktrees": 0,
+                    "freed_bytes": 0, "apparent_bytes": 0, "disk_freed_bytes": 0}
+    for payload in payloads:
+        counts = payload.get("counts") or {}
+        for key in totals:
+            value = counts.get(key)
+            if value is None:
+                if key in counts:
+                    totals[key] = None
+            elif totals[key] is not None:
+                totals[key] += int(value)
+    return totals
+
+
+def _janitor_sweep(top, *, apply, json_mode, daily, min_age_s, purge_age_s,
+                   artifact_age_s, pressure_age_s, pressure_pct, cooldown_s,
+                   state_target, skips, now):
+    """One repository sweep. Returns ``(payload, human lines)``; prints nothing."""
     cooldown_left = apply_cooldown_left(state_target, top, cooldown_s, now) if apply else 0.0
     if cooldown_left > 0:
         # A scheduled run right after load or another apply run must not
@@ -688,9 +822,6 @@ def cmd_janitor(argv: list[str]) -> int:
             "disk_freed_bytes": disk_freed,
         },
     }
-    if json_mode:
-        errors.emit_json(payload)
-        return errors.OK
     if disk_freed is None:
         disk_freed_field = "disk_freed_bytes=unknown disk_freed=unknown"
     else:
@@ -716,5 +847,4 @@ def cmd_janitor(argv: list[str]) -> int:
     if not dry_run and freed_bytes:
         lines.append(worktrees.reclaim_note(freed_bytes, disk_freed))
     lines.append(answer)
-    print("\n".join(lines))
-    return errors.OK
+    return payload, lines

@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -299,7 +300,9 @@ class UnmarkedWorkerTests(GcBase):
         self.assertTrue(folder.is_dir())
 
     def test_unmarked_hand_made_folder_is_kept(self):
-        folder = self.unmarked("serving-history-plan", age_when=NOW - 86400)
+        # Inside the 24h unmarked age a hand-made folder is still kept;
+        # past it the generic unmarked rule below reclaims it.
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 2 * 3600)
         verdict = scratchgc.assess(folder, NOW, 5 / 24, scratchgc.live_labels(NOW))
         self.assertEqual(verdict["action"], "keep", verdict)
         self.assertIn("no owner marker", verdict["reason"])
@@ -308,7 +311,7 @@ class UnmarkedWorkerTests(GcBase):
         self.assertTrue(folder.is_dir())
 
     def test_unmarked_postgres_data_folder_is_kept(self):
-        folder = self.unmarked("hub-exec-pgdata-x", age_when=NOW - 86400)
+        folder = self.unmarked("hub-exec-pgdata-x", age_when=NOW - 2 * 3600)
         verdict = scratchgc.assess(folder, NOW, 5 / 24, scratchgc.live_labels(NOW))
         self.assertEqual(verdict["action"], "keep", verdict)
         self.assertIn("no owner marker", verdict["reason"])
@@ -353,6 +356,121 @@ class UnmarkedWorkerTests(GcBase):
         report = scratchgc.gc(self.root, 5 / 24, apply=True, now=NOW)
         self.assertEqual(report["removed_count"], 0)
         self.assertTrue(folder.is_dir())
+
+    def test_unmarked_hand_made_idle_over_a_day_is_reclaimed(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        verdict = scratchgc.assess(folder, NOW, 7, scratchgc.live_labels(NOW),
+                                    unmarked_age_s=86400, root=self.root)
+        self.assertEqual(verdict["action"], "reclaim", verdict)
+        self.assertEqual(verdict["reason"], "unmarked folder idle over 24 h")
+        report = scratchgc.gc(self.root, 7, apply=True, now=NOW)
+        self.assertEqual(report["removed_count"], 1)
+        self.assertFalse(folder.exists())
+
+    def test_unmarked_hand_made_recent_is_kept_under_the_age(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 2 * 3600)
+        verdict = scratchgc.assess(folder, NOW, 7, scratchgc.live_labels(NOW),
+                                    unmarked_age_s=86400, root=self.root)
+        self.assertEqual(verdict["action"], "keep", verdict)
+        self.assertIn("idle under 24 h", verdict["reason"])
+
+    def test_unmarked_folder_with_a_live_launcher_is_kept_by_the_generic_rule(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        self.live.return_value = {"serving-history-plan"}
+        verdict = scratchgc.assess(folder, NOW, 7, scratchgc.live_labels(NOW),
+                                    unmarked_age_s=86400, root=self.root)
+        self.assertEqual(verdict["action"], "keep", verdict)
+        self.assertEqual(verdict["reason"], "live launcher")
+
+    def test_unmarked_folder_in_use_is_kept_by_the_generic_rule(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        with mock.patch("dash.scratchgc._folder_used", return_value=True):
+            verdict = scratchgc.assess(folder, NOW, 7, scratchgc.live_labels(NOW),
+                                        unmarked_age_s=86400, root=self.root)
+        self.assertEqual(verdict["action"], "keep", verdict)
+        self.assertEqual(verdict["reason"], "in use")
+
+    def test_unmarked_folder_kept_when_the_use_check_cannot_run(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        with mock.patch("dash.scratchgc._folder_used", return_value=None):
+            verdict = scratchgc.assess(folder, NOW, 7, scratchgc.live_labels(NOW),
+                                        unmarked_age_s=86400, root=self.root)
+        self.assertEqual(verdict["action"], "keep", verdict)
+        self.assertEqual(verdict["reason"], "process-use check did not run")
+
+    def test_folder_named_on_a_command_line_is_in_use(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)", str(folder)])
+        self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=10)))
+        time.sleep(0.3)
+        self.assertTrue(scratchgc._folder_used(str(folder)))
+        verdict = scratchgc.assess(folder, NOW, 7, scratchgc.live_labels(NOW),
+                                    unmarked_age_s=86400, root=self.root)
+        self.assertEqual(verdict["action"], "keep", verdict)
+        self.assertEqual(verdict["reason"], "in use")
+
+    def test_folder_as_a_process_cwd_is_in_use(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"], cwd=str(folder))
+        self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=10)))
+        time.sleep(0.3)
+        self.assertTrue(scratchgc._folder_used(str(folder)))
+
+    def test_unmarked_age_flag_is_parsed(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = scratchgc.cmd_scratch(["gc", "--unmarked-age", "24h", "--apply"])
+        self.assertEqual(code, 0)
+        self.assertIn("unmarked folders idle over 24 h", buf.getvalue())
+        self.assertFalse(folder.exists())
+
+    def test_unmarked_age_flag_rejects_a_bad_value(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(scratchgc.cmd_scratch(["gc", "--unmarked-age", "soon"]), 2)
+
+    def test_keep_file_in_the_folder_protects_it(self):
+        folder = self.make("ws4-plan-done")
+        (folder / ".agent-keep").write_text("keep\n", encoding="utf-8")
+        verdict = scratchgc.assess(folder, NOW, 7, scratchgc.live_labels(NOW), root=self.root)
+        self.assertEqual(verdict["action"], "keep", verdict)
+        self.assertEqual(verdict["reason"], "kept by .agent-keep")
+        self.assertTrue(verdict["keep_file"])
+        report = scratchgc.gc(self.root, 7, apply=True, now=NOW)
+        self.assertEqual(report["removed_count"], 0)
+        self.assertEqual(report["kept_by_keep_file_count"], 1)
+        self.assertEqual(report["kept_by_keep_file"], [str(folder)])
+        self.assertTrue(folder.is_dir())
+
+    def test_keep_file_at_an_ancestor_protects_only_below_it(self):
+        kept = self.unmarked("ws57-exec-data", age_when=NOW - 25 * 3600, ws="WS57")
+        (self.root / "WS57" / ".agent-keep").write_text("keep\n", encoding="utf-8")
+        other = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        report = scratchgc.gc(self.root, 7, apply=True, now=NOW)
+        self.assertEqual(report["kept_by_keep_file"], [str(kept)])
+        self.assertTrue(kept.is_dir())
+        self.assertFalse(other.exists())
+
+    def test_keep_file_at_the_scratch_root_protects_everything(self):
+        folder = self.unmarked("serving-history-plan", age_when=NOW - 25 * 3600)
+        (self.root / ".agent-keep").write_text("keep\n", encoding="utf-8")
+        report = scratchgc.gc(self.root, 7, apply=True, now=NOW)
+        self.assertEqual(report["removed_count"], 0)
+        self.assertEqual(report["kept_by_keep_file_count"], 1)
+        self.assertTrue(folder.is_dir())
+
+    def test_keep_file_is_reported_separately(self):
+        self.unmarked("ws57-exec-data", age_when=NOW - 25 * 3600, ws="WS57")
+        (self.root / "WS57" / ".agent-keep").write_text("keep\n", encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = scratchgc.cmd_scratch(["gc"])
+        self.assertEqual(code, 0)
+        text = buf.getvalue()
+        self.assertIn("kept by .agent-keep: 1 folder(s)", text)
+        self.assertIn("keep-file WS57/ws57-exec-data", text)
 
 
 class LogCompactionTests(GcBase):

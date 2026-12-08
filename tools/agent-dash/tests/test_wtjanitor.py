@@ -8,7 +8,9 @@ the artifact age, and a dry-run deletes nothing.
 """
 import contextlib
 import io
+import json
 import os
+import plistlib
 
 os.environ["AGENT_DASH_IGNORE_LOCAL"] = "1"
 
@@ -401,6 +403,131 @@ class JanitorTest(unittest.TestCase):
             agent_dash.main(["worktrees", "janitor", "--repo", str(repo)]),
             0,
         )
+
+
+class DiscoverJanitorTest(unittest.TestCase):
+    """--discover finds main checkouts with linked worktrees to depth 2."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="dash-discover-"))
+        self.gh_patch = mock.patch.object(worktrees, "gh_pr_merged", return_value=False)
+        self.gh_patch.start()
+        self.addCleanup(self.gh_patch.stop)
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.root)], check=False, timeout=60))
+        self.addCleanup(worktrees._MERGED_HEADS.clear)
+
+    def _repo_at(self, path):
+        path.mkdir(parents=True, exist_ok=True)
+        git(path, "init", "-b", "main")
+        (path / "base.txt").write_text("base\n", encoding="utf-8")
+        git(path, "add", ".")
+        git(path, "commit", "-m", "base commit")
+        git(path, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return path
+
+    def _merged_lane(self, repo, branch="lane-x"):
+        worktree = add_worktree(repo, "wt", branch)
+        commit_in(worktree, "lane.txt")
+        merge_into_main(repo, branch)
+        make_old_tree(worktree, 30)
+        return worktree
+
+    def _run_discover(self, root, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = wtjanitor.cmd_janitor(["--discover", str(root), *extra])
+        return code, out.getvalue()
+
+    def test_discover_finds_repos_up_to_depth_two(self):
+        repo_a = self._repo_at(self.root / "repo-a")
+        self._merged_lane(repo_a, "lane-a")
+        repo_b = self._repo_at(self.root / "group" / "repo-b")
+        self._merged_lane(repo_b, "lane-b")
+        self._repo_at(self.root / "repo-c")
+        deep = self._repo_at(self.root / "group" / "deeper" / "repo-deep")
+        self._merged_lane(deep, "lane-deep")
+        (self.root / "notrepo").mkdir()
+        found = wtjanitor.discover_repos([str(self.root)])
+        self.assertEqual(found, sorted([os.path.realpath(str(repo_a)), os.path.realpath(str(repo_b))]))
+        self.assertEqual(wtjanitor.discover_repos([str(repo_a)]), [os.path.realpath(str(repo_a))])
+        self.assertEqual(
+            wtjanitor.discover_repos([str(self.root), str(self.root), str(self.root / "missing")]),
+            found,
+        )
+
+    def test_discover_sweeps_each_repo_with_the_same_flags(self):
+        repo_a = self._repo_at(self.root / "repo-a")
+        lane_a = self._merged_lane(repo_a, "lane-a")
+        repo_b = self._repo_at(self.root / "group" / "repo-b")
+        lane_b = self._merged_lane(repo_b, "lane-b")
+        code, text = self._run_discover(self.root, "--apply", "--min-age", "2h")
+        self.assertEqual(code, 0, text)
+        self.assertFalse(lane_a.exists(), text)
+        self.assertFalse(lane_b.exists(), text)
+        self.assertEqual(text.count("ANSWER:"), 2, text)
+        self.assertIn("== " + os.path.realpath(str(repo_a)), text)
+        self.assertIn("== " + os.path.realpath(str(repo_b)), text)
+
+    def test_discover_dry_run_removes_nothing(self):
+        repo_a = self._repo_at(self.root / "repo-a")
+        lane_a = self._merged_lane(repo_a, "lane-a")
+        code, text = self._run_discover(self.root)
+        self.assertEqual(code, 0, text)
+        self.assertTrue(lane_a.is_dir())
+        self.assertIn("would reap", text)
+
+    def test_discover_json_wraps_each_repo_payload(self):
+        repo_a = self._repo_at(self.root / "repo-a")
+        self._merged_lane(repo_a, "lane-a")
+        repo_b = self._repo_at(self.root / "group" / "repo-b")
+        self._merged_lane(repo_b, "lane-b")
+        code, text = self._run_discover(self.root, "--json")
+        self.assertEqual(code, 0, text)
+        payload = json.loads(text)
+        self.assertEqual(len(payload["repos"]), 2)
+        self.assertEqual(payload["counts"]["reaped"], 2)
+
+    def test_repo_without_a_remote_or_gh_still_sweeps(self):
+        repo_b = self._repo_at(self.root / "group" / "repo-b")
+        self.assertEqual(git(repo_b, "remote"), "")
+        lane_b = self._merged_lane(repo_b, "lane-b")
+        real_run = subprocess.run
+
+        def fake_run(args, **kwargs):
+            if args and args[0] == "gh":
+                raise OSError("gh unavailable")
+            return real_run(args, **kwargs)
+
+        self.gh_patch.stop()
+        worktrees._MERGED_HEADS.clear()
+        try:
+            with mock.patch.object(worktrees.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(worktrees.merged_pr_heads(repo_b), frozenset())
+                worktrees._MERGED_HEADS.clear()
+                code, text = self._run_discover(self.root, "--apply")
+        finally:
+            self.gh_patch.start()
+        self.assertEqual(code, 0, text)
+        self.assertFalse(lane_b.exists(), text)
+
+    def test_discover_missing_root_reports_none_found(self):
+        code, text = self._run_discover(self.root / "missing")
+        self.assertEqual(code, 0, text)
+        self.assertIn("no repositories with linked worktrees", text)
+
+    def test_plist_template_uses_hourly_discovery(self):
+        """The launchd template sweeps by discovery hourly, not a repo loop."""
+        plist_path = Path(__file__).resolve().parents[1] / "launchd" / "com.agent-dash.wtreap.plist"
+        with open(plist_path, "rb") as handle:
+            plist = plistlib.load(handle)
+        self.assertEqual(plist["StartInterval"], 3600)
+        arguments = " ".join(plist["ProgramArguments"])
+        self.assertIn("--discover __HOME__/Documents/projects", arguments)
+        self.assertIn("--min-age 2h", arguments)
+        self.assertIn("--purge-age 2h", arguments)
+        self.assertIn("--apply-cooldown 1h", arguments)
+        self.assertIn("--unmarked-age 24h", arguments)
+        self.assertNotIn("__REPOS__", arguments)
 
 
 class MaintenanceTest(unittest.TestCase):

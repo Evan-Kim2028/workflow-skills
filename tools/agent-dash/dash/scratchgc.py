@@ -22,8 +22,18 @@ Two rules relax the age cutoff, and only the age cutoff:
   is older than ``--older-than-days``, but only when its name is a worker run
   label (``hub``/``ws<n>`` plus ``exec``/``review``/``plan``/``coord``), its
   path is not a Postgres data directory or a ``.db`` file, and no live
-  launcher names it. Every other unmarked folder is kept, and so is a folder
-  whose marker file exists but cannot be read.
+  launcher names it;
+- any other unmarked folder (hand-made venvs, clusters, intermediates) is
+  reclaimed by ``gc`` once its newest file is older than ``--unmarked-age``
+  (default 24h) and no process uses it: no live launcher names it, no
+  process has it as cwd or holds a file open in it, names it on a command
+  line, or runs Postgres with a data directory under it. A folder whose
+  marker file exists but cannot be read is still kept.
+
+A ``.agent-keep`` file in a scratch folder, or in any ancestor folder up
+to the scratch root, protects everything below it: such folders are
+never removed, by ``gc`` or by ``ws archive`` cleanup, and they are
+reported separately as kept by keep file.
 
 ``gc`` is a dry run unless ``--apply``. Each candidate is assessed a
 second time just before removal, so a run that started in between is
@@ -52,9 +62,13 @@ import sys
 import time
 from pathlib import Path
 
-from dash import scratchdir
+from dash import scratchdir, worktrees
 
 DEFAULT_OLDER_DAYS = 7.0
+DEFAULT_UNMARKED_AGE_S = 24 * 3600.0
+KEEP_FILE = ".agent-keep"
+PROC_SCAN_MAX_PIDS = 4096
+PS_TIMEOUT_S = 10
 LSOF_TIMEOUT_S = 60
 LOG_MIN_BYTES = 100 * 1024 * 1024
 LOG_IDLE_HOURS = 6.0
@@ -194,6 +208,98 @@ def _proc_open_in(folder: str) -> bool | None:
     return None
 
 
+def _human_span(seconds: float) -> str:
+    """A duration like ``24 h`` for report lines."""
+    span = float(seconds or 0)
+    if span >= 3600:
+        return f"{span / 3600:g} h"
+    if span >= 60:
+        return f"{span / 60:g} m"
+    return f"{span:g} s"
+
+
+def _kept_by_keep_file(folder: Path, root: Path | None) -> bool:
+    """True when a ``.agent-keep`` sits in ``folder`` or an ancestor to ``root``."""
+    chain = [Path(folder), *Path(folder).parents]
+    if root is not None:
+        stop = os.path.realpath(str(root))
+        trimmed = []
+        for item in chain:
+            trimmed.append(item)
+            if os.path.realpath(str(item)) == stop:
+                break
+        chain = trimmed
+    return any(os.path.lexists(item / KEEP_FILE) for item in chain)
+
+
+def _folder_used(folder: str) -> bool | None:
+    """True when a process uses ``folder``, False when none does, None unknown.
+
+    Uses are a cwd at or under the folder, a file held open in it
+    (``_proc_open_in``), or the folder path on a command line. The last
+    covers a running Postgres started with ``-D`` pointing at a data
+    directory under the folder, whose path appears in its argv.
+    """
+    given = folder
+    folder = os.path.realpath(folder)
+    opened = _proc_open_in(folder)
+    if opened:
+        return True
+    unknown = opened is None
+    mine = os.getpid()
+    prefix = folder.rstrip("/") + "/"
+    if os.path.isdir("/proc/self"):
+        try:
+            pids = [p for p in os.listdir("/proc") if p.isdigit()][:PROC_SCAN_MAX_PIDS]
+        except OSError:
+            return None
+        if not pids:
+            return None
+        for pid in pids:
+            if int(pid) == mine:
+                continue
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = ""
+            if cwd and (cwd == folder or cwd.startswith(prefix)):
+                return True
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                    raw = handle.read(65536)
+            except OSError:
+                continue
+            command = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+            if folder in command or given in command:
+                return True
+        return None if unknown else False
+    try:
+        listing = subprocess.run(
+            ["ps", "-eo", "pid,command"], capture_output=True, text=True, timeout=PS_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listing.returncode != 0:
+        return None
+    for line in (listing.stdout or "").splitlines():
+        if folder in line or given in line:
+            return True
+    try:
+        cwds = subprocess.run(
+            ["lsof", "-d", "cwd", "-n", "-Fpn"], capture_output=True, text=True, timeout=PS_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if cwds.returncode != 0:
+        return None
+    for line in (cwds.stdout or "").splitlines():
+        if line.startswith("n"):
+            name = os.path.realpath(line[1:])
+            if name == folder or name.startswith(prefix):
+                return True
+    return None if unknown else False
+
+
 def _unmarked_worker(folder: Path) -> bool:
     """True when an unmarked folder looks like a launcher-made worker folder."""
     if not WORKER_LABEL_RE.fullmatch(folder.name):
@@ -202,8 +308,15 @@ def _unmarked_worker(folder: Path) -> bool:
 
 
 def assess(folder, now: float, older_than_days: float | None, live: set | None,
-           finished_after_hours: float | None = None) -> dict:
-    """Verdict for one scratch folder: ``action`` is ``reclaim`` or ``keep``."""
+           finished_after_hours: float | None = None,
+           unmarked_age_s: float | None = None, root=None) -> dict:
+    """Verdict for one scratch folder: ``action`` is ``reclaim`` or ``keep``.
+
+    ``unmarked_age_s`` enables the generic unmarked-folder rule (any
+    folder without an owner marker, idle past the age and unused);
+    ``gc`` passes its default, while ``ws archive`` cleanup leaves it
+    off. ``root`` bounds the ``.agent-keep`` ancestor walk.
+    """
     folder = Path(folder)
     row = {
         "path": str(folder),
@@ -213,6 +326,7 @@ def assess(folder, now: float, older_than_days: float | None, live: set | None,
         "newest": 0.0,
         "action": "keep",
         "reason": "",
+        "keep_file": False,
     }
 
     def keep(reason: str) -> dict:
@@ -225,25 +339,44 @@ def assess(folder, now: float, older_than_days: float | None, live: set | None,
     row["newest"] = newest
     if not walked:
         return keep("cannot read the folder")
+    if _kept_by_keep_file(folder, Path(root) if root is not None else None):
+        row["keep_file"] = True
+        return keep("kept by .agent-keep")
     owner = scratchdir.read_owner(folder)
     if owner is None:
         if os.path.lexists(folder / scratchdir.OWNER_FILE):
             return keep("owner marker unreadable")
-        if older_than_days is None or not _unmarked_worker(folder):
+        if older_than_days is not None and _unmarked_worker(folder):
+            if live is None:
+                return keep("live-process check did not run")
+            if folder.name in live:
+                return keep("live launcher")
+            in_use = _proc_open_in(str(folder))
+            if in_use is None:
+                return keep("open-handle check did not run")
+            if in_use:
+                return keep("in use")
+            if newest > now - float(older_than_days) * 86400:
+                return keep(f"newest file is under {older_than_days:g} days old")
+            row["action"] = "reclaim"
+            row["reason"] = "unmarked worker folder, stale"
+            return row
+        if unmarked_age_s is None:
             return keep("no owner marker: not made by a launcher")
         if live is None:
             return keep("live-process check did not run")
         if folder.name in live:
             return keep("live launcher")
-        in_use = _proc_open_in(str(folder))
-        if in_use is None:
-            return keep("open-handle check did not run")
-        if in_use:
+        used = _folder_used(str(folder))
+        if used is None:
+            return keep("process-use check did not run")
+        if used:
             return keep("in use")
-        if newest > now - float(older_than_days) * 86400:
-            return keep(f"newest file is under {older_than_days:g} days old")
+        if newest > now - float(unmarked_age_s):
+            return keep("no owner marker: not made by a launcher, idle under "
+                        + _human_span(float(unmarked_age_s)))
         row["action"] = "reclaim"
-        row["reason"] = "unmarked worker folder, stale"
+        row["reason"] = "unmarked folder idle over " + _human_span(float(unmarked_age_s))
         return row
     if str(owner.get("label", "")) != folder.name:
         return keep("owner marker names another run")
@@ -285,11 +418,14 @@ def _folders(root: Path):
 
 
 def scan(root, now: float | None = None, older_than_days: float | None = DEFAULT_OLDER_DAYS,
-         finished_after_hours: float | None = None) -> list:
+         finished_after_hours: float | None = None,
+         unmarked_age_s: float | None = DEFAULT_UNMARKED_AGE_S) -> list:
     """Assessed rows for every scratch folder under ``root`` (read-only)."""
     moment = time.time() if now is None else float(now)
     live = live_labels(moment)
-    return [assess(f, moment, older_than_days, live, finished_after_hours) for f in _folders(Path(root))]
+    base = Path(root)
+    return [assess(f, moment, older_than_days, live, finished_after_hours,
+                   unmarked_age_s=unmarked_age_s, root=base) for f in _folders(base)]
 
 
 def _remove(folder: Path) -> bool:
@@ -306,10 +442,12 @@ def _remove(folder: Path) -> bool:
 
 def gc(root, older_than_days: float = DEFAULT_OLDER_DAYS, apply: bool = False, now: float | None = None,
        finished_after_hours: float | None = None, compact_logs: bool = True,
-       log_min_bytes: int = LOG_MIN_BYTES, log_idle_hours: float = LOG_IDLE_HOURS) -> dict:
+       log_min_bytes: int = LOG_MIN_BYTES, log_idle_hours: float = LOG_IDLE_HOURS,
+       unmarked_age_s: float | None = DEFAULT_UNMARKED_AGE_S) -> dict:
     """Dry run by default. With ``apply``, removes each reclaimable folder."""
     moment = time.time() if now is None else float(now)
-    rows = scan(root, moment, older_than_days, finished_after_hours)
+    rows = scan(root, moment, older_than_days, finished_after_hours,
+                unmarked_age_s=unmarked_age_s)
     reclaim = [r for r in rows if r["action"] == "reclaim"]
     removed = []
     failed = []
@@ -317,13 +455,16 @@ def gc(root, older_than_days: float = DEFAULT_OLDER_DAYS, apply: bool = False, n
         live = live_labels(moment)
         for row in reclaim:
             folder = Path(row["path"])
-            again = assess(folder, moment, older_than_days, live, finished_after_hours)
+            again = assess(folder, moment, older_than_days, live, finished_after_hours,
+                           unmarked_age_s=unmarked_age_s, root=Path(root))
             if again["action"] != "reclaim":
                 row["action"] = "keep"
                 row["reason"] = again["reason"]
+                row["keep_file"] = bool(again.get("keep_file"))
                 continue
             (removed if _remove(folder) else failed).append(row)
     freed = sum(r["bytes"] for r in removed)
+    kept_by_keep = [r for r in rows if r.get("keep_file")]
     logs = None
     if compact_logs:
         logs = compress_logs(root, apply=apply, now=moment,
@@ -333,6 +474,7 @@ def gc(root, older_than_days: float = DEFAULT_OLDER_DAYS, apply: bool = False, n
         "apply": bool(apply),
         "older_than_days": float(older_than_days),
         "finished_after_hours": None if finished_after_hours is None else float(finished_after_hours),
+        "unmarked_age_s": None if unmarked_age_s is None else float(unmarked_age_s),
         "rows": rows,
         "reclaimable": sum(r["bytes"] for r in reclaim),
         "reclaimable_count": len(reclaim),
@@ -340,6 +482,9 @@ def gc(root, older_than_days: float = DEFAULT_OLDER_DAYS, apply: bool = False, n
         "freed": freed,
         "failed": [r["path"] for r in failed],
         "kept_count": sum(1 for r in rows if r["action"] == "keep"),
+        "kept_by_keep_file": [r["path"] for r in kept_by_keep],
+        "kept_by_keep_file_count": len(kept_by_keep),
+        "kept_by_keep_file_bytes": sum(r["bytes"] for r in kept_by_keep),
         "logs": logs,
     }
 
@@ -401,9 +546,10 @@ def workstream_live(ws: str, root=None, now: float | None = None) -> tuple[bool,
     live = live_labels(moment)
     if live is None:
         return False, []
+    base = Path(root) if root is not None else scratchdir.scratch_root()
     blocked = []
     for folder in workstream_folders(ws, root):
-        row = assess(folder, moment, None, live)
+        row = assess(folder, moment, None, live, root=base)
         if row["reason"] in LIVE_REASONS:
             blocked.append(folder.name)
     for label in sorted(live):
@@ -423,8 +569,9 @@ def remove_workstream(ws: str, root=None, now: float | None = None) -> dict:
     if live is None:
         out["kept"].append("live-process check did not run")
         return out
+    base = Path(root) if root is not None else scratchdir.scratch_root()
     for folder in workstream_folders(ws, root):
-        row = assess(folder, moment, None, live)
+        row = assess(folder, moment, None, live, root=base)
         if row["action"] != "reclaim":
             out["kept"].append(f"{folder.name} ({row['reason']})")
             continue
@@ -644,9 +791,14 @@ def compress_logs(root, apply: bool = False, now: float | None = None,
 
 SCRATCH_USAGE = """usage:
   python3 agent_dash.py scratch gc [--older-than-days N] [--finished-after-hours H]
-                                   [--log-min-mb N] [--log-idle-hours H] [--no-compact-logs]
-                                   [--apply] [--json]
+                                   [--unmarked-age 24h] [--log-min-mb N] [--log-idle-hours H]
+                                   [--no-compact-logs] [--apply] [--json]
   python3 agent_dash.py scratch status [--top N] [--json]
+
+--unmarked-age takes a duration (30s, 90m, 24h, 2d): folders without an
+owner marker are reclaimed once idle past it and unused by any process.
+A .agent-keep file in a folder or any ancestor up to the scratch root
+protects the folders below it from removal, in gc and in ws archive.
 """
 
 
@@ -679,6 +831,7 @@ def cmd_scratch(argv: list[str]) -> int:
     if verb == "gc":
         flags = _parse_flags(rest, {"--apply": True, "--json": True, "--no-compact-logs": True,
                                     "--older-than-days": False, "--finished-after-hours": False,
+                                    "--unmarked-age": False,
                                     "--log-min-mb": False, "--log-idle-hours": False})
         if flags is None:
             print(SCRATCH_USAGE, end="", file=sys.stderr)
@@ -720,6 +873,15 @@ def cmd_scratch(argv: list[str]) -> int:
                 print(f"--log-min-mb must be a finite number of 0 or more, got {log_min_mb!r}",
                       file=sys.stderr)
                 return 2
+        unmarked_raw = flags.get("--unmarked-age")
+        unmarked_age_s = DEFAULT_UNMARKED_AGE_S
+        if unmarked_raw is not None:
+            parsed_unmarked = worktrees.parse_duration(str(unmarked_raw))
+            if parsed_unmarked is None:
+                print(f"--unmarked-age needs a duration like 24h, got {unmarked_raw!r}",
+                      file=sys.stderr)
+                return 2
+            unmarked_age_s = parsed_unmarked
         log_idle = flags.get("--log-idle-hours")
         if log_idle is not None:
             try:
@@ -732,7 +894,7 @@ def cmd_scratch(argv: list[str]) -> int:
                       file=sys.stderr)
                 return 2
         report = gc(root, older_than_days=days, apply=bool(flags.get("--apply")),
-                    finished_after_hours=finished,
+                    finished_after_hours=finished, unmarked_age_s=unmarked_age_s,
                     compact_logs=not flags.get("--no-compact-logs"),
                     log_min_bytes=int(LOG_MIN_BYTES if log_min_mb is None else log_min_mb * 1024 * 1024),
                     log_idle_hours=LOG_IDLE_HOURS if log_idle is None else log_idle)
@@ -766,6 +928,8 @@ def _print_gc(report: dict) -> None:
     print(f"scratch gc ({mode}) under {report['root']}, folders finished more than {report['older_than_days']:g} days ago:")
     if report.get("finished_after_hours") is not None:
         print(f"  finished runs idle over {report['finished_after_hours']:g} h are reclaimed too")
+    if report.get("unmarked_age_s") is not None:
+        print(f"  unmarked folders idle over {_human_span(report['unmarked_age_s'])} are reclaimed too")
     for row in report["rows"]:
         if row["action"] == "reclaim":
             print(f"  reclaim  {row['workstream']}/{row['label']}  {human(row['bytes'])}")
@@ -780,6 +944,12 @@ def _print_gc(report: dict) -> None:
         print(f"reclaimable: {report['reclaimable_count']} folder(s), {human(report['reclaimable'])}. "
               "Re-run with --apply to remove them.")
     print(f"kept: {report['kept_count']} folder(s)")
+    keep_file_rows = [r for r in report["rows"] if r.get("keep_file")]
+    if keep_file_rows:
+        print(f"kept by .agent-keep: {len(keep_file_rows)} folder(s), "
+              f"{human(sum(r['bytes'] for r in keep_file_rows))}")
+        for row in keep_file_rows:
+            print(f"  keep-file {row['workstream']}/{row['label']}")
     logs = report.get("logs")
     if logs:
         floor = f"over {human(logs['min_bytes'])} idle {logs['idle_hours']:g} h"

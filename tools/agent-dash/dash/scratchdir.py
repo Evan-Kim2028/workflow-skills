@@ -17,7 +17,10 @@ The root is ``AGENT_DASH_SCRATCH_ROOT`` when set, else
 path as ``AGENT_SCRATCH``. :func:`ensure` also writes an owner marker
 (``.agent-scratch.json``) that names the label and the run folder, so
 ``scratch gc`` can tell whether the run is still live. A folder without a
-marker was not made by a launcher and ``scratch gc`` never touches it.
+marker was not made by a launcher; ``scratch gc`` reclaims it only once
+it has sat idle past ``--unmarked-age`` (default 24h) with no process
+using it. A ``.agent-keep`` file in a folder or any ancestor up to the
+scratch root protects the folders below it from removal entirely.
 
 Stdlib only; never reads a prompt, a report, or an env file.
 """
