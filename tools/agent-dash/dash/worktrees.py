@@ -53,7 +53,7 @@ from dash import errors
 WORKTREES_USAGE = """agent-dash worktrees reaper and disk janitor
 
   python3 agent_dash.py worktrees reap --repo <path> [--apply] [--skip <path-or-branch>] [--min-age <dur>] [--purge-age <dur>] [--json]
-  python3 agent_dash.py worktrees janitor --repo <path> [--apply] [--min-age 4h] [--purge-age <dur>] [--artifact-age 24h] [--pressure-pct 12] [--daily-maintenance] [--json]
+  python3 agent_dash.py worktrees janitor (--repo <path> | --discover <root>) [--apply] [--min-age 2h] [--purge-age <dur>] [--artifact-age 24h] [--pressure-pct 12] [--daily-maintenance] [--json]
 
 Dry-run by default: prints what would go, removes nothing. Pass --apply
 to remove worktrees and delete their branches. Every guard must hold:
