@@ -95,7 +95,7 @@ USAGE = """agent-dash: local read-only execution dashboard
   python3 agent_dash.py label make --scope ws11 --mark plan --slug scout-10-partition-cold [--round 1]
   python3 agent_dash.py label check <label> [--ws WS11]
   python3 agent_dash.py ws list [--state S[,S...]|all] [--json]
-  python3 agent_dash.py ws new <ID> "<title>" [--state planned|active]
+  python3 agent_dash.py ws new next|<ID> "<title>" [--state planned|active]
   python3 agent_dash.py ws state <ID> <state> [--force] [--note "..."]
   python3 agent_dash.py ws archive <ID> [--force] [--note "..."] [--keep-scratch]
   python3 agent_dash.py ws restore <ID>

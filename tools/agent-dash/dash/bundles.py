@@ -57,7 +57,7 @@ _MAX_BYTES = 2_000_000
 WS_USAGE = """agent-dash workstream bundles
 
   python3 agent_dash.py ws list [--state S[,S...]|all]
-  python3 agent_dash.py ws new <ID> "<title>" [--state planned|active|paused|done|archived|dropped]
+  python3 agent_dash.py ws new next|<ID> "<title>" [--state planned|active|paused|done|archived|dropped]
   python3 agent_dash.py ws state <ID> <state> [--force] [--note "..."]
   python3 agent_dash.py ws archive <ID> [--force] [--note "..."] [--keep-scratch]
   python3 agent_dash.py ws restore <ID>
@@ -805,11 +805,33 @@ def start_prompt_text(ws: str, root: Path | None = None) -> str | None:
     return text + "\n" + linear_start_section(ws, root)
 
 
+_NUMBERED_WS = re.compile(r"^WS(\d+)$", re.IGNORECASE)
+
+
+def highest_registered_ws_number(root: Path) -> int:
+    """Highest WS<n> bundle in the registry, any state. Branch names never count."""
+    if not root.is_dir():
+        return 0
+    numbers = [int(m.group(1)) for child in root.iterdir() if child.is_dir() and (m := _NUMBERED_WS.match(child.name))]
+    return max(numbers, default=0)
+
+
 def cmd_new(ws: str, title: str, root: Path | None = None, state: str = "active") -> int:
     import time as _time
 
     from dash.lifecycle import STATES
 
+    base = Path(root) if root is not None else workstreams_root()
+    highest = highest_registered_ws_number(base)
+    if ws.lower() == "next":
+        ws = f"WS{highest + 1}"
+    elif (m := _NUMBERED_WS.match(ws)) and highest and int(m.group(1)) > highest + 1:
+        print(
+            f"note: {ws} skips WS{highest + 1}..WS{int(m.group(1)) - 1}; the registry's next number is "
+            f"WS{highest + 1}. Run: python3 agent_dash.py ws new next \"{title.strip()}\"",
+            file=sys.stderr,
+            flush=True,
+        )
     if not _ID.match(ws):
         print(f"bad bundle id {ws!r}: use 1-32 chars, letters, digits, _ or -", flush=True)
         return errors.USAGE
@@ -819,7 +841,6 @@ def cmd_new(ws: str, title: str, root: Path | None = None, state: str = "active"
     if state not in STATES:
         print(f"unknown state {state!r}. Use one of: {', '.join(STATES)}", flush=True)
         return errors.USAGE
-    base = Path(root) if root is not None else workstreams_root()
     dest = base / ws
     if dest.exists():
         print(f"bundle {ws} already exists at {dest}. Run: python3 agent_dash.py ws validate {ws}", flush=True)

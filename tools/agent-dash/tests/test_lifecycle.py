@@ -3,6 +3,8 @@ import os
 os.environ["AGENT_DASH_IGNORE_LOCAL"] = "1"
 os.environ.setdefault("AGENT_DASH_WORKSTREAMS", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fixtures", "bundles"))
 import http.server
+import io
+import contextlib
 import json
 import os
 import threading
@@ -82,6 +84,24 @@ class LifecycleFieldsTest(unittest.TestCase):
         self.assertEqual(cmd_new("WS8", "Other", state="bogus"), 2)
         self.assertEqual(cmd_ws(["new", "WS7", "Third", "--state", "bogus"]), 2)
         self.assertFalse((self.root / "WS7").exists())
+
+    def test_new_next_takes_the_registry_number_after_the_highest(self):
+        self.assertEqual(cmd_ws(["new", "WS8", "Upstream lane"]), 0)
+        self.assertEqual(cmd_ws(["new", "WS9", "Archived lane", "--state", "archived"]), 0)
+        self.assertEqual(cmd_ws(["new", "next", "Fresh lane"]), 0)
+        self.assertEqual(_meta(self.root, "WS10")["title"], "Fresh lane")
+
+    def test_new_next_in_an_empty_registry_is_ws1(self):
+        self.assertEqual(cmd_ws(["new", "next", "First lane"]), 0)
+        self.assertTrue((self.root / "WS1" / "bundle.json").is_file())
+
+    def test_new_with_a_skipped_number_names_the_next_free_one(self):
+        self.assertEqual(cmd_ws(["new", "WS9", "Example workstream"]), 0)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cmd_ws(["new", "WS128", "Far ahead"]), 0)
+        self.assertIn("skips WS10..WS127", err.getvalue())
+        self.assertIn("ws new next", err.getvalue())
 
     def test_invalid_fields_fail_validate_with_next_command(self):
         self.assertEqual(cmd_ws(["new", "WS9", "Example workstream"]), 0)
