@@ -12,6 +12,7 @@ import copy as _copy
 
 from dash import perfmon as _perf
 from dash.models import HARNESS_NAMES, harness_of, run_model_key
+from dash.pricing import has_catalog_row as _has_catalog_row
 from dash.outcomes import outcome_class, outcome_reason
 
 from .runs import (_is_manifest_twin, _nearest_twin,
@@ -420,6 +421,15 @@ class SummarizeMixin:
                     "recent_total": finished_total,
                     "mismatches": mismatches,
                 }
+                _hours = (roll["until"] - roll["since"]) / 3600 if roll["until"] > roll["since"] else 0
+                _known = [
+                    f"unpriced (known, no published rate) model: {entry['model']} "
+                    f"({entry['tokens']} tokens in {_hours:g} h)"
+                    for entry in self._unpriced_models_locked(roll["since"], roll["until"], None)
+                    if _has_catalog_row(entry["model"])
+                ]
+                if _known:
+                    payload["known_unpriced"] = _known
                 if archived_ws is not None:
                     archived = _archived_aggregate(roll["rows"], set(archived_ws))
                     payload["archived"] = archived
@@ -559,6 +569,10 @@ class SummarizeMixin:
                 )
             hours = (roll["until"] - roll["since"]) / 3600 if roll["until"] > roll["since"] else 0
             for entry in self._unpriced_models_locked(roll["since"], roll["until"], None):
+                # A catalog row with null rates is deliberately unpublished
+                # (known, reported separately), not drift. No row is drift.
+                if _has_catalog_row(entry["model"]):
+                    continue
                 mismatches.append(
                     f"unpriced model: {entry['model']} ({entry['tokens']} tokens in {hours:g} h)"
                 )

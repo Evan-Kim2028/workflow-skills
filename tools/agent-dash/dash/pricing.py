@@ -160,6 +160,15 @@ def status(model: str | None, table=None) -> dict:
     }
 
 
+def has_catalog_row(model: str | None, table=None) -> bool:
+    """True when the catalog carries a row for ``model``, priced or not.
+
+    A row with null rates (``muse-wonder-full-1.0``) is deliberately
+    unpublished: known, and not drift. No row at all is drift.
+    """
+    return _lookup(model, catalog() if table is None else table) is not None
+
+
 def band_for(model: str | None, ts, table=None) -> str | None:
     """``"peak"`` or ``"offpeak"`` for a time-banded row, else None.
 
