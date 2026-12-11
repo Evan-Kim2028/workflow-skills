@@ -590,6 +590,26 @@ class RunCheckClassificationTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("unpriced", reason)
 
+    def test_known_unpriced_model_passes(self):
+        ok, reason = self._check(
+            self.TABLE
+            + "KNOWN UNPRICED (catalog row with no published rate; not drift):\n"
+            + "  - unpriced (known, no published rate) model: muse-wonder-full-1.0 (500 tokens in 24 h)\n"
+        )
+        self.assertTrue(ok, reason)
+        self.assertIn("known unpriced", reason)
+
+    def test_known_plus_unknown_unpriced_fails(self):
+        ok, reason = self._check(
+            self.TABLE
+            + "KNOWN UNPRICED (catalog row with no published rate; not drift):\n"
+            + "  - unpriced (known, no published rate) model: muse-wonder-full-1.0 (500 tokens in 24 h)\n"
+            + "MISMATCHES:\n"
+            + "  - unpriced model: someprovider/new-model (500 tokens in 24 h)\n"
+        )
+        self.assertFalse(ok)
+        self.assertIn("unpriced", reason)
+
     def test_generic_failure_fails(self):
         ok, reason = self._check("check failed: exit 2")
         self.assertFalse(ok)

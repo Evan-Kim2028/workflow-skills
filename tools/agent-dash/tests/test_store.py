@@ -1162,6 +1162,47 @@ class ReconcileTest(unittest.TestCase):
         self._run("claude-main:lead:main", "claude-main", "opus", "ws1-lead", "running", now - 900, None)
         self._run("dagster:job:nightly", "dagster", "dagster", "nightly-job", "running", now - 800, None)
 
+    def _usage_model(self, model, tokens=100):
+        now = self.now
+        self._run("muse:u:ws1-u", "muse", "muse", "ws1-u", "done", now - 200, now - 50, session="s-u")
+        self.store.add_usage(
+            {
+                "ts": now - 100,
+                "session_id": "s-u",
+                "run_id": "muse:u:ws1-u",
+                "model": model,
+                "tool": "muse",
+                "message_id": "m-u1",
+                "input": tokens,
+                "output": tokens // 2,
+                "cache_read": 0,
+                "cache_write": 0,
+            }
+        )
+
+    def test_known_unpriced_is_not_a_mismatch(self):
+        """Null-rate catalog row (muse-wonder-full-1.0): reported known, no failure."""
+        self._usage_model("muse-wonder-full-1.0")
+        report = self.store.reconcile_numbers(self.now, self.since, self.until, processes=[])
+        self.assertFalse(
+            any("unpriced model: muse-wonder-full-1.0" in item for item in report["mismatches"]),
+            report["mismatches"],
+        )
+        self.assertEqual(
+            report.get("known_unpriced"),
+            ["unpriced (known, no published rate) model: muse-wonder-full-1.0 (150 tokens in 12 h)"],
+        )
+
+    def test_unknown_unpriced_is_a_mismatch(self):
+        """No catalog row: drift, still a mismatch and never known."""
+        self._usage_model("no-such-model-xyz")
+        report = self.store.reconcile_numbers(self.now, self.since, self.until, processes=[])
+        self.assertIn(
+            "unpriced model: no-such-model-xyz (150 tokens in 12 h)",
+            report["mismatches"],
+        )
+        self.assertFalse(report.get("known_unpriced"))
+
     def test_rows_plus_unassigned_equal_all(self):
         self.seed()
         roll = self.store.ws_rollup(self.now, self.since, self.until)

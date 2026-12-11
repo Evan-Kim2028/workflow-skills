@@ -17,6 +17,7 @@ from dash.pricing import (
     catalog_sig,
     cost,
     family,
+    has_catalog_row,
     health_block,
     load,
     reprice,
@@ -257,6 +258,14 @@ class CatalogTest(unittest.TestCase):
             self.assertIsNone(rows[model]["output"])
             self.assertFalse(status(model)["priced"])
             self.assertIsNone(cost(model, 10, 10, 10, 0))
+
+    def test_catalog_row_known_but_unpriced_vs_absent(self):
+        """A null-rate row is known (deliberately unpublished); no row is drift."""
+        self.assertTrue(has_catalog_row("muse-wonder-full-1.0"))
+        self.assertFalse(status("muse-wonder-full-1.0")["priced"])
+        self.assertTrue(has_catalog_row("claude-sonnet-5-5"))
+        self.assertFalse(has_catalog_row("no-such-model-xyz-123"))
+        self.assertFalse(has_catalog_row(None))
 
     def test_family_is_unchanged(self):
         self.assertEqual(family("claude-opus-5-5"), "opus")

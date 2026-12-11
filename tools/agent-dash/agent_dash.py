@@ -1766,6 +1766,11 @@ def cmd_check(argv: list[str]) -> int:
             f"cost_usd {float(all_time.get('cost_usd', 0.0)):.2f}"
         )
     mismatches = payload.get("mismatches", [])
+    known_unpriced = payload.get("known_unpriced") or []
+    if known_unpriced:
+        print("KNOWN UNPRICED (catalog row with no published rate; not drift):")
+        for item in known_unpriced:
+            print(f"  - {item}")
     if mismatches:
         print("MISMATCHES:")
         for item in mismatches:

@@ -441,6 +441,7 @@ def restart_release(release_tool: Path | str, yes_live: bool = False) -> tuple[b
 
 
 TRANSIENT_CHECK_MARKERS = ("stale running", "dagster run missing", "source stalled")
+KNOWN_UNPRICED_MARKER = "unpriced (known, no published rate)"
 TOKEN_DRIFT = re.compile(r"(?:^|[\s-])(?:[a-z0-9_.]*tokens[a-z0-9_]*|cost_usd[a-z0-9_]*):")
 
 
@@ -451,11 +452,14 @@ def run_check(release_tool: Path | str) -> tuple[bool, str]:
     restart window (workers churn under load) does not gate the deploy:
     the new code is judged by the pricing/health gate, not by whether a
     sibling worker died in the 30 s check window. Transient markers are
-    classified first, so a stale row never masks the deploy. Everything
-    else fails, including the real drift lines (``unpriced model:`` and
-    a metric line such as ``tokens:`` or ``cost_usd:``). The check
-    table's own headers (``tokens``, ``cost_usd``) carry no colon and
-    never match.
+    classified first, so a stale row never masks the deploy. A model
+    whose catalog row exists with null rates is deliberately
+    unpublished (``unpriced (known, no published rate)``): reported by
+    ``check`` but not drift, so known-only output never gates the
+    deploy. Everything else fails, including the real drift lines
+    (``unpriced model:`` with no catalog row, and a metric line such as
+    ``tokens:`` or ``cost_usd:``). The check table's own headers
+    (``tokens``, ``cost_usd``) carry no colon and never match.
     """
     cli = Path(release_tool) / "agent_dash.py"
     ok, reason = _run([sys.executable, str(cli), "check"], Path(release_tool), CHECK_TIMEOUT_S, "check")
@@ -464,6 +468,11 @@ def run_check(release_tool: Path | str) -> tuple[bool, str]:
     lower = reason.lower()
     if any(marker in lower for marker in TRANSIENT_CHECK_MARKERS):
         return True, f"check has transient stale ({reason[:120]}); deploy continues"
+    mismatch_lines = [
+        line.strip() for line in lower.splitlines() if line.strip().startswith("- ")
+    ]
+    if mismatch_lines and all(KNOWN_UNPRICED_MARKER in line for line in mismatch_lines):
+        return True, f"check lists only known unpriced models ({reason[:120]}); deploy continues"
     if "unpriced" in lower or TOKEN_DRIFT.search(lower):
         return False, reason
     return False, reason
