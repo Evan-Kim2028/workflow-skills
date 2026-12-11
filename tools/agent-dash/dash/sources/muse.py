@@ -13,7 +13,11 @@ manifest row exists, it is the timestamp of the first event in
 ``session.jsonl``. The label slot is then the session uuid, and
 ``session_id`` on the run and on each usage row is that same uuid. A later
 row for the same session may fill a blank label. It does not replace a
-known start with an empty one. A manifest row with no model, no live
+known start with an empty one. The CLI logs the bare placeholder ``muse``
+as its model, so a run's model resolves specific-first: the log event model
+when specific, then the live ``--model`` flag, the manifest model, the
+``<label>.meta.json`` model beside the manifest, and the launching tier's
+configured model; the placeholder is only the fallback. A manifest row with no model, no live
 process, no log event, and no stored row opens no run: a launch intent is
 not evidence, so it never becomes a placeholder ``muse-unknown`` row.
 
@@ -93,7 +97,15 @@ def _poll(store, cfg, now):
                 continue
             for row in _parse_manifest(text):
                 row["parent_session_id"] = parent
+                row["pad"] = pad
                 _keep_latest(manifests, row)
+    for row in manifests.values():
+        meta = _read_meta(row.get("pad"), row.get("label"))
+        if meta:
+            if isinstance(meta.get("model"), str) and meta["model"].strip():
+                row["meta_model"] = meta["model"].strip()
+            if isinstance(meta.get("tier"), str) and meta["tier"].strip():
+                row["meta_tier"] = meta["tier"].strip()
 
     procs_sig = _processes_sig(processes)
     for row in manifests.values():
@@ -267,6 +279,8 @@ def reset_state() -> None:
     _INDEX_BY_ROOT.clear()
     _dir_cache.clear()
     _TAILED.clear()
+    _meta_cache.clear()
+    _registry_cache.clear()
     _last_clock_repair[0] = None
     _last_orphan_repair[0] = None
     _last_merge[0] = None
@@ -364,6 +378,15 @@ def _tail_file(store, path, sid, manifests, muse_parent, budget, per_file, now, 
                     "reasoning": ev["reasoning"],
                 }
             )
+    for row in usage_rows:
+        if _is_placeholder_model(row.get("model")):
+            resolved = _resolved_model(
+                _manifest_row(manifests, row.get("session_id")),
+                row.get("model"),
+                _live_model(processes, row.get("session_id")),
+            )
+            if resolved and not _is_placeholder_model(resolved):
+                row["model"] = resolved
     if usage_rows:
         try:
             batch = getattr(store, "add_usage_batch", None)
@@ -433,6 +456,118 @@ def _parse_line(line, fallback_sid):
     }
 
 
+#: Harness names ``run_worker.py`` appends after the tier cell. An older
+#: five-cell muse row (tier in the model slot, harness last) is told apart
+#: from a newer one (model, tier) by this set.
+_HARNESS_CELLS = frozenset(
+    {"muse", "cursor", "grok", "grok-cli", "pi", "codex", "commandcode", "claude", "generic", "composer", "dagster"}
+)
+
+_meta_cache: dict = {}
+_registry_cache: dict = {}
+META_CAP = 65536
+
+
+def _is_placeholder_model(model) -> bool:
+    """True for the bare ``muse`` placeholder the CLI logs as its model."""
+    return not isinstance(model, str) or not model.strip() or model.strip().lower() == "muse"
+
+
+def _specific_model(model):
+    if _is_placeholder_model(model):
+        return None
+    return model.strip()
+
+
+def _read_meta(pad, label):
+    """``<label>.meta.json`` beside the manifest, or {}. Never raises."""
+    if not pad or not isinstance(label, str) or not label or "/" in label or "\\" in label:
+        return {}
+    path = os.path.join(pad, "%s.meta.json" % label)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    sig = (st.st_size, st.st_mtime_ns)
+    hit = _meta_cache.get(path)
+    if hit and hit[0] == sig:
+        return hit[1]
+    try:
+        with open(path, "rb") as fh:
+            data = json.loads(fh.read(META_CAP).decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return {}
+    meta = data if isinstance(data, dict) else {}
+    _meta_cache[path] = (sig, meta)
+    return meta
+
+
+def _workers_by_tier() -> dict:
+    """Registry workers by tier name, ``workers.local.json`` winning."""
+    try:
+        from dash.locate import layered_path
+
+        path = layered_path("workers", "AGENT_DASH_WORKERS")
+    except Exception:
+        path = None
+    if path is None:
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[2] / "workers.example.json"
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    sig = (str(path), st.st_mtime_ns, st.st_size)
+    hit = _registry_cache.get("workers")
+    if hit and hit[0] == sig:
+        return hit[1]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    workers = data.get("workers") if isinstance(data, dict) else None
+    workers = workers if isinstance(workers, dict) else {}
+    _registry_cache["workers"] = (sig, workers)
+    return workers
+
+
+def _tier_config_model(row):
+    """Model the launching tier is configured with, or None."""
+    if not row:
+        return None
+    workers = _workers_by_tier()
+    for name in (row.get("tier"), row.get("meta_tier"), row.get("model")):
+        text = str(name or "").strip()
+        worker = workers.get(text) if text else None
+        if isinstance(worker, dict):
+            specific = _specific_model(worker.get("model"))
+            if specific:
+                return specific
+    return None
+
+
+def _resolved_model(row, event_model, live_model=None):
+    """The run's model: specific event model first, then the live process
+    flag, the manifest model, the ``<label>.meta.json`` model, and the
+    launching tier's configured model. The bare ``muse`` placeholder the
+    CLI logs never overrides a specific model; it is only the fallback
+    when nothing specific is known.
+    """
+    row = row or {}
+    for cand in (event_model, live_model, row.get("model"), row.get("meta_model")):
+        specific = _specific_model(cand)
+        if specific:
+            return specific
+    tier_model = _tier_config_model(row)
+    if tier_model:
+        return tier_model
+    for cand in (event_model, live_model, row.get("model"), row.get("meta_model")):
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return None
+
+
 def _upsert_run(store, sid, manifests, muse_parent, model, have_log_start, log_ts, processes=None, log_path=None):
     row = _manifest_row(manifests, sid)
     ident = row["session_id"] if row and row.get("session_id") else sid
@@ -447,17 +582,10 @@ def _upsert_run(store, sid, manifests, muse_parent, model, have_log_start, log_t
     }
     if row and row.get("label"):
         run["label"] = row["label"]
-    if model:
-        run["model"] = model
-    elif processes:
-        live_model = _live_model(processes, ident)
-        if live_model:
-            run["model"] = live_model
-    if not run.get("model") and row and row.get("model"):
-        # The launcher records the worker model in the manifest TSV when
-        # it knows it; a session whose log has no completion yet still
-        # names its model this way instead of reading unknown.
-        run["model"] = row["model"]
+    live_model = _live_model(processes, ident) if processes else None
+    resolved = _resolved_model(row, model, live_model)
+    if resolved:
+        run["model"] = resolved
     if parent:
         run["parent_session_id"] = parent
     start, clock = _start_clock(store, run_id, row, have_log_start, log_ts, log_path)
@@ -685,8 +813,14 @@ def _parse_manifest(text):
             except ValueError:
                 started = None
         model = parts[3].strip() if len(parts) > 3 and parts[3].strip() else None
+        tier = parts[4].strip() if len(parts) > 4 and parts[4].strip() else None
+        if len(parts) == 5 and tier is not None and tier.lower() in _HARNESS_CELLS:
+            # Older rows had no model column: the tier sits in the model
+            # slot and the harness last. Keep the tier out of the model
+            # slot so meta/tier-config resolution names the real model.
+            tier, model = model, None
         rows.append(
-            {"label": label, "session_id": sid, "started_at": started, "model": model}
+            {"label": label, "session_id": sid, "started_at": started, "model": model, "tier": tier}
         )
     return rows
 
@@ -706,19 +840,19 @@ def _keep_latest(manifests, row):
     old_ts = prev.get("started_at")
     if new_ts is None and old_ts is not None:
         merged = dict(prev)
-        _fill_blank(merged, row, ("label", "parent_session_id", "model"))
+        _fill_blank(merged, row, ("label", "parent_session_id", "model", "tier", "pad"))
         manifests[key] = merged
         return
     if old_ts is None and new_ts is not None:
         merged = dict(row)
-        _fill_blank(merged, prev, ("label", "parent_session_id", "model"))
+        _fill_blank(merged, prev, ("label", "parent_session_id", "model", "tier", "pad"))
         manifests[key] = merged
         return
     if (new_ts or -1) >= (old_ts or -1):
         merged = dict(row)
         if merged.get("started_at") is None and old_ts is not None:
             merged["started_at"] = old_ts
-        _fill_blank(merged, prev, ("label", "parent_session_id", "model"))
+        _fill_blank(merged, prev, ("label", "parent_session_id", "model", "tier", "pad"))
         manifests[key] = merged
         return
     manifests[key] = prev

@@ -1052,6 +1052,11 @@ def append_manifest(worker, run_dir, label, session_id, epoch, model, tier="", h
     )
     name = str(worker.get("manifest") or default_name)
     cols = [str(col) for col in (worker.get("columns") or default_cols)]
+    if (worker.get("kind") or "") == "muse" and "model" not in cols:
+        # Sources read the model from the fourth cell positionally. A
+        # muse entry that declares no model column would land the
+        # appended tier there instead, so the real model goes in first.
+        cols.insert(3, "model")
     values = {
         "label": label,
         "session_id": session_id,

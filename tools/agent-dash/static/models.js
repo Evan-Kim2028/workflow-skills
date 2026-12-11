@@ -14,7 +14,7 @@
   var FAM = {
     claude: {name: "Claude", hue: "--s1", order: ["opus", "fable", "sonnet", "haiku"]},
     cursor: {name: "Cursor", hue: "--s4", order: ["grok-4.7", "composer-2.5"]},
-    muse: {name: "muse", hue: "--s5", order: ["muse-spark-1.3", "muse-wonder-1.0"]},
+    muse: {name: "muse", hue: "--s5", order: ["muse-spark-1.3", "muse-wonder-1.0", "muse-ember-1.1-contributor"]},
     glm: {name: "GLM", hue: "--s6", order: ["glm-5.3", "glm-5.3-flash"]},
     deepseek: {name: "DeepSeek", hue: "--s8", order: ["deepseek-flash", "deepseek-v4-pro"]},
     beam: {name: "Beam", hue: "--s11", order: ["beam-1.0", "beam"]},
@@ -79,8 +79,9 @@
        model. Mirrors the exact-id branch in dash/models.py. */
     if (m === "muse") return ["muse", "muse-spark-1.3-contributor"];
     /* Muse Ember is a free model with its own catalog row; the generic muse
-       regex would read it as muse-unknown. Mirrors dash/models.py. */
-    if (/muse-ember/.test(m)) return ["muse", "muse-ember-1.0"];
+       regex would read it as muse-unknown. Ember 1.1 ids take the 1.1
+       contributor key, not 1.0. Mirrors dash/models.py. */
+    if (/muse-ember/.test(m)) return ["muse", /muse-ember-1\.1/.test(m) ? "muse-ember-1.1-contributor" : "muse-ember-1.0"];
     if (/muse/.test(m)) { v = /muse-(spark|wonder)(?:-full)?-(\d+(?:\.\d+)?)/.exec(m); return ["muse", v ? "muse-" + v[1] + "-" + v[2] : "muse-unknown"]; }
     if (/codex/.test(h) || m === "codex-unknown") return ["codex", m || "codex-unknown"];
     if (/^gpt-/.test(m) || m === "gpt-reserve" || /^codex-/.test(m)) return ["codex", m];

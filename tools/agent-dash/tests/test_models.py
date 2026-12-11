@@ -88,6 +88,23 @@ class MuseEmberTest(unittest.TestCase):
         self.assertEqual(_tool_key(run), "muse")
         self.assertEqual(_feed_tool_key(run), "muse")
 
+    def test_ember_11_ids_map_to_the_contributor_key(self):
+        for model in ("muse-ember-1.1-contributor", "muse-ember-1.1"):
+            self.assertEqual(model_key(model), ("muse", "muse-ember-1.1-contributor"), model)
+            self.assertEqual(
+                run_model_key({"model": model, "tier": "muse", "source": "muse"}),
+                "muse-ember-1.1-contributor",
+                model,
+            )
+
+    def test_ember_11_id_displays_as_ember_11(self):
+        self.assertEqual(model_name("muse-ember-1.1-contributor"), "muse Ember 1.1")
+        self.assertEqual(model_name("muse-ember-1.1"), "muse Ember 1.1")
+
+    def test_ember_11_ids_price_at_zero(self):
+        for model in ("muse-ember-1.1-contributor", "muse-ember-1.1"):
+            self.assertEqual(cost(model, 1_000_000, 1_000_000, 0, 0), 0, model)
+
 
 class BeamFamilyTest(unittest.TestCase):
     def test_beam_ids_map_to_beam(self):
@@ -366,6 +383,7 @@ class DisplayNameTest(unittest.TestCase):
         "muse": "muse Spark 1.3",
         "muse-spark-1.3-contributor": "muse Spark 1.3",
         "muse-ember-1.0": "muse Ember 1.0",
+        "muse-ember-1.1-contributor": "muse Ember 1.1",
         "reflection/Beam-1.0-501B-A23B": "Beam 1.0",
         "gpt-6-luna": "GPT-6 Luna",
         "gpt-6.1-sol": "GPT-6.1 Sol",

@@ -8,7 +8,9 @@ model key such as ``grok-4.7`` or ``composer-2.5``. DeepSeek ids map to
 Kimi K3.1 ids (``morph/morph-kimik31``, ``kimi-k3.1``) map to ``kimi-k3.1``.
 The bare ``muse`` id (the muse CLI's placeholder model string) maps to
 ``muse-spark-1.3-contributor``, the rate those runs bill at. A ``muse-ember``
-id maps to ``muse-ember-1.0``, the free model the catalog prices at $0. Any model
+id maps to ``muse-ember-1.0``, the free model the catalog prices at $0, except
+``muse-ember-1.1`` ids, which map to ``muse-ember-1.1-contributor``, its own
+catalog row. Any model
 id containing ``beam`` (case-insensitive) maps to the ``beam`` family under
 ``beam-<ver>`` when the id carries a version (``reflection/Beam-1.0`` reads
 ``beam-1.0``) else ``beam``, whichever harness ran it. Codex ids (``gpt-*``,
@@ -118,6 +120,8 @@ def model_key(model: str | None, hint: str | None = None) -> tuple[str, str]:
     if m == "muse":
         return "muse", "muse-spark-1.3-contributor"
     if "muse-ember" in m:
+        if "muse-ember-1.1" in m:
+            return "muse", "muse-ember-1.1-contributor"
         return "muse", "muse-ember-1.0"
     if "muse" in m:
         match = re.search(r"muse-(spark|wonder)(?:-full)?-(\d+(?:\.\d+)?)", m)
