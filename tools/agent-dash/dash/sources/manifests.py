@@ -30,6 +30,7 @@ and ``process_ttl_s`` (default 30).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -88,6 +89,7 @@ _log = logging.getLogger("agent_dash.manifests")
 _scan_cache: dict = {}
 _tsv_cache: dict = {}
 _text_cache: dict = {}
+_meta_cache: dict = {}
 _runs: dict = {}
 _emit_sig: dict = {}
 _dir_cache: dict = {}
@@ -108,6 +110,7 @@ def reset_state() -> None:
     _scan_cache.clear()
     _tsv_cache.clear()
     _text_cache.clear()
+    _meta_cache.clear()
     _runs.clear()
     _emit_sig.clear()
     _dir_cache.clear()
@@ -502,6 +505,32 @@ def _superseded(store, source, run_id, label, started_at) -> bool:
         return False
 
 
+def _meta_model(scratch, label):
+    """Model from ``<label>.meta.json`` beside the TSV, or None. Never raises."""
+    if not scratch or not label:
+        return None
+    path = os.path.join(scratch, "%s.meta.json" % label)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    sig = (st.st_size, st.st_mtime_ns)
+    hit = _meta_cache.get(path)
+    if hit and hit[0] == sig:
+        return hit[1]
+    try:
+        with open(path, "rb") as fh:
+            data = json.loads(fh.read(SCAN_CAP).decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+    model = data.get("model") if isinstance(data, dict) else None
+    model = model.strip() if isinstance(model, str) and model.strip() else None
+    if model is not None and model.lower() == "muse":
+        model = None
+    _meta_cache[path] = (sig, model)
+    return model
+
+
 def _emit_manifest(
     store, parent, scratch, source, directory, default_tier, row, now, left, per_file, live,
     flat: bool = False,
@@ -514,6 +543,15 @@ def _emit_manifest(
     report_path = os.path.join(base, f"report-{label}.md")
     run_id = _run_id(source, directory, row["session_uuid"], parent, label, row["started_at"])
     model = row["model"]
+    if source == "muse":
+        # Older muse rows hold the tier (bare ``muse``) in the model slot;
+        # the meta file beside the TSV names the real model. Never emit
+        # the placeholder over the muse source's resolved model.
+        meta_model = _meta_model(scratch, label)
+        if meta_model:
+            model = meta_model
+        elif not model or model.strip().lower() == "muse":
+            model = None
     # The recorded tier (fifth cell) is what run_worker launched; the model
     # map and the directory default are fallbacks for older rows.
     tier = row.get("tier") or tier_of(model) or default_tier

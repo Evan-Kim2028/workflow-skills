@@ -832,6 +832,100 @@ class MuseTests(unittest.TestCase):
             self.poll(store, cfg, 1792153002)
             self.assertEqual(store.usage_n, saved_n)
 
+    def test_bare_event_model_falls_back_to_manifest_model(self):
+        # The CLI logs the bare placeholder "muse"; the manifest model wins
+        # for both the run row and the priced usage rows.
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = os.path.join(tmp, "sessions")
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            path = os.path.join(sessions, "2026", "10", "16", SID, "session.jsonl")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as fh:
+                fh.write(mc(SID, "a", input=100, output=10, model="muse"))
+            with open(os.path.join(scratch, "muse-sessions.tsv"), "w") as fh:
+                fh.write("ws7-notes\t%s\t1792152010\tmuse-ember-1.1-contributor\n" % SID)
+            store = Store()
+            self.poll(store, self.cfg(sessions, scratch), 1792153000)
+            self.assertEqual(store.usage[("muse", SID, "a")]["model"], "muse-ember-1.1-contributor")
+            run = store.runs["muse:%s:ws7-notes" % SID]
+            self.assertEqual(run["model"], "muse-ember-1.1-contributor")
+
+    def test_specific_event_model_wins_over_manifest_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = os.path.join(tmp, "sessions")
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            path = os.path.join(sessions, "2026", "10", "16", SID, "session.jsonl")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as fh:
+                fh.write(mc(SID, "a", input=100, output=10, model="muse-ember-1.0"))
+            with open(os.path.join(scratch, "muse-sessions.tsv"), "w") as fh:
+                fh.write("ws7-notes\t%s\t1792152010\tmuse-spark-1.3-contributor\n" % SID)
+            store = Store()
+            self.poll(store, self.cfg(sessions, scratch), 1792153000)
+            self.assertEqual(store.usage[("muse", SID, "a")]["model"], "muse-ember-1.0")
+            run = store.runs["muse:%s:ws7-notes" % SID]
+            self.assertEqual(run["model"], "muse-ember-1.0")
+
+    def test_bare_event_model_falls_back_to_meta_for_old_row(self):
+        # Older rows hold the tier in the model slot (fourth cell "muse",
+        # harness fifth). The meta file beside the manifest names the
+        # real model those runs launched with.
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = os.path.join(tmp, "sessions")
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            path = os.path.join(sessions, "2026", "10", "16", SID, "session.jsonl")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as fh:
+                fh.write(mc(SID, "a", input=100, output=10, model="muse"))
+            with open(os.path.join(scratch, "muse-sessions.tsv"), "w") as fh:
+                fh.write("ws7-notes\t%s\t1792152010\tmuse\tmuse\n" % SID)
+            with open(os.path.join(scratch, "ws7-notes.meta.json"), "w") as fh:
+                json.dump({"label": "ws7-notes", "tier": "muse", "model": "muse-ember-1.1-contributor"}, fh)
+            store = Store()
+            self.poll(store, self.cfg(sessions, scratch), 1792153000)
+            self.assertEqual(store.usage[("muse", SID, "a")]["model"], "muse-ember-1.1-contributor")
+            run = store.runs["muse:%s:ws7-notes" % SID]
+            self.assertEqual(run["model"], "muse-ember-1.1-contributor")
+        rows = muse._parse_manifest("ws7-notes\t%s\t1792152010\tmuse\tmuse\n" % SID)
+        self.assertIsNone(rows[0]["model"])
+        self.assertEqual(rows[0]["tier"], "muse")
+
+    def test_bare_event_model_falls_back_to_tier_config_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = os.path.join(tmp, "sessions")
+            scratch = os.path.join(tmp, "scratch")
+            os.makedirs(scratch)
+            path = os.path.join(sessions, "2026", "10", "16", SID, "session.jsonl")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as fh:
+                fh.write(mc(SID, "a", input=100, output=10, model="muse"))
+            with open(os.path.join(scratch, "muse-sessions.tsv"), "w") as fh:
+                fh.write("ws7-notes\t%s\t1792152010\t\tmuse-ember-1.1\tmuse\n" % SID)
+            reg = os.path.join(tmp, "workers.json")
+            with open(reg, "w") as fh:
+                json.dump(
+                    {"workers": {"muse-ember-1.1": {"kind": "muse", "model": "muse-ember-1.1-contributor"}}},
+                    fh,
+                )
+            old = os.environ.get("AGENT_DASH_WORKERS")
+            os.environ["AGENT_DASH_WORKERS"] = reg
+            muse._registry_cache.clear()
+            try:
+                store = Store()
+                self.poll(store, self.cfg(sessions, scratch), 1792153000)
+            finally:
+                if old is None:
+                    os.environ.pop("AGENT_DASH_WORKERS", None)
+                else:
+                    os.environ["AGENT_DASH_WORKERS"] = old
+                muse._registry_cache.clear()
+            self.assertEqual(store.usage[("muse", SID, "a")]["model"], "muse-ember-1.1-contributor")
+            run = store.runs["muse:%s:ws7-notes" % SID]
+            self.assertEqual(run["model"], "muse-ember-1.1-contributor")
+
     def test_ember_session_index_bounded_walk(self):
         # _locate falls back to a single walk per TTL, not a glob per sid.
         with tempfile.TemporaryDirectory() as tmp:

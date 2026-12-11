@@ -747,7 +747,7 @@ class OpenRouterFreeAndGrokBuildTest(unittest.TestCase):
 
     def test_ember_prices_at_zero_free(self):
         rows = {row["model"]: row for row in load()}
-        for model in ("muse-ember-1.0", "meta/muse-ember-1.0"):
+        for model in ("muse-ember-1.0", "meta/muse-ember-1.0", "muse-ember-1.1-contributor", "muse-ember-1.1"):
             row = rows[model]
             self.assertEqual(row["provider"], "meta" if "meta/" not in model else "command-code/meta", model)
             self.assertEqual(row["input"], 0, model)

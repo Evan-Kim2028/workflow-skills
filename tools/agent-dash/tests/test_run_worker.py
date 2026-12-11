@@ -487,6 +487,26 @@ class RunWorkerTests(unittest.TestCase):
                 os.environ["AGENT_DASH_WORKSTREAMS"] = old_ws
         self.assertFalse((self.run_dir / "muse-sessions.tsv").exists())
 
+    def test_append_manifest_writes_the_model_for_a_muse_entry_without_one(self):
+        # A muse registry entry that declares no model column still writes
+        # the real model in the fourth cell, ahead of tier and harness.
+        worker = {"kind": "muse", "columns": ["label", "session_id", "epoch"]}
+        runner.append_manifest(
+            worker,
+            self.run_dir,
+            "ws1-plan-lane-1",
+            SID,
+            NOW,
+            "muse-ember-1.1-contributor",
+            tier="muse-ember-1.1",
+            harness="muse",
+        )
+        row = (self.run_dir / "muse-sessions.tsv").read_text(encoding="utf-8").strip().split("\t")
+        self.assertEqual(
+            row,
+            ["ws1-plan-lane-1", SID, "1700000000", "muse-ember-1.1-contributor", "muse-ember-1.1", "muse"],
+        )
+
     def test_auto_skips_a_worker_in_cooldown(self):
         self.counts = {}
         (self.state / "worker-cooldowns.json").write_text(

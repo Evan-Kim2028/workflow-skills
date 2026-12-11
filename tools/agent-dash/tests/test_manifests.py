@@ -104,6 +104,26 @@ class ManifestUnitTests(unittest.TestCase):
         self.assertIsNone(rows[0]["session_uuid"])
         self.assertIsNone(rows[1]["model"])
 
+    def test_muse_old_row_takes_its_model_from_the_meta_file(self):
+        # Older muse rows hold the tier in the model slot; the emit must
+        # carry the meta file's real model, never the bare placeholder.
+        manifests.reset_state()
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(os.path.join(tmp, "out-ws1-x.md"), "PASS\n", NOW)
+            _write(
+                os.path.join(tmp, "ws1-x.meta.json"),
+                json.dumps({"label": "ws1-x", "tier": "muse", "model": "muse-ember-1.1-contributor"}),
+                NOW,
+            )
+            row = manifests.parse_manifest_text(f"ws1-x\t{MUSE}\t1700000000\tmuse\tmuse\n")[0]
+            store = MemStore()
+            manifests._emit_manifest(
+                store, None, tmp, "muse", "muse", "muse", row, NOW, 1024 * 1024,
+                1024 * 1024, live=set(), flat=True,
+            )
+            run = store.runs["muse:%s:ws1-x" % MUSE]
+            self.assertEqual(run["model"], "muse-ember-1.1-contributor")
+
     def test_verdict_regex(self):
         self.assertEqual(manifests.verdict_of("PASS\n"), "PASS")
         self.assertEqual(manifests.verdict_of("PASS. more text\n"), "PASS")
