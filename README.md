@@ -1,5 +1,7 @@
 # workflow-skills
 
+An open-source, agent-first Linear with no server or database to host: workstreams, tasks and decisions are plain files on your laptop, and the agents edit them directly. Plans carry gates and dependencies, every agent run is tied to a task with its token cost, and one local dashboard shows what is planned, running, done and what it cost.
+
 <img src="docs/img/dashboard-flow.svg" width="900" alt="Flow from agents through collectors to the store and dashboard, plus six steps for scoping work so it can be tracked">
 
 The dashboard workstream is one local page that tracks many agents working in parallel across tools. With several agents running at once, you lose track of what is planned, running, done, and what it costs. The dashboard reads what agents already write, shows it by workstream, and nudges agents to scope and label work so it stays trackable.
@@ -53,3 +55,7 @@ The lead loop is [Running a workstream end to end](tools/agent-dash/docs/workstr
 - [tools/agent-dash/CONTRACT.md](tools/agent-dash/CONTRACT.md)
 - [tools/agent-dash/docs/live-release.md](tools/agent-dash/docs/live-release.md)
 - [tools/agent-dash/docs/log-archive.md](tools/agent-dash/docs/log-archive.md)
+
+## License
+
+MIT. See [LICENSE](LICENSE).
