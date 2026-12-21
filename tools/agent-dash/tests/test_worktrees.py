@@ -568,5 +568,15 @@ class MergedPrLookupTest(unittest.TestCase):
             self.assertFalse(worktrees.gh_pr_merged("/repo/y", "lane-a"))
 
 
+class RemoveWorktreeTimeoutTest(unittest.TestCase):
+    def test_removal_outlasts_the_ordinary_git_timeout(self):
+        """A large worktree on a busy disk is not killed half-deleted at the ordinary git timeout."""
+        done = subprocess.CompletedProcess(args=["git"], returncode=0, stdout="", stderr="")
+        with mock.patch.object(worktrees.subprocess, "run", return_value=done) as run:
+            ok, _ = worktrees.remove_worktree("/repo/x", "/repo/x-lane", force=True)
+        self.assertTrue(ok)
+        self.assertGreaterEqual(run.call_args.kwargs["timeout"], 10 * worktrees.GIT_TIMEOUT_S)
+
+
 if __name__ == "__main__":
     unittest.main()

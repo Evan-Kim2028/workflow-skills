@@ -116,6 +116,7 @@ LIVE_CHECK_FAILED = "live-process check did not run; kept"
 GC_TRIGGER_STATUSES = ("prog", "done", "dropped")
 
 GIT_TIMEOUT_S = 30
+WORKTREE_REMOVE_TIMEOUT_S = 600
 GH_TIMEOUT_S = 15
 PS_TIMEOUT_S = 10
 FETCH_TIMEOUT_S = 60
@@ -1059,7 +1060,7 @@ def remove_worktree(repo_top: str, path: str) -> tuple[bool, str]:
     are ever deleted.
     """
     for nested in _nested_worktrees(repo_top, path):
-        proc = _run_git(repo_top, "worktree", "remove", "--force", nested)
+        proc = _run_git(repo_top, "worktree", "remove", "--force", nested, timeout=WORKTREE_REMOVE_TIMEOUT_S)
         if proc is None:
             return False, "nested worktree remove did not finish (" + nested + "); kept"
         if proc.returncode != 0:
@@ -1072,7 +1073,7 @@ def remove_worktree(repo_top: str, path: str) -> tuple[bool, str]:
         allowlisted = [rel for rel in ignored if _ignored_is_regenerable(rel)]
         if allowlisted:
             _remove_regenerable(path, allowlisted)
-    proc = _run_git(repo_top, "worktree", "remove", path)
+    proc = _run_git(repo_top, "worktree", "remove", path, timeout=WORKTREE_REMOVE_TIMEOUT_S)
     if proc is None:
         return False, "git worktree remove did not finish"
     if proc.returncode != 0:
