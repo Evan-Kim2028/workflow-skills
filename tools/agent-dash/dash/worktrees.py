@@ -76,6 +76,7 @@ remain. See `worktrees janitor --help` for its guards.
 MAIN_REF = "origin/main"
 DEFAULT_MIN_AGE_S = 3.0 * 3600.0
 GIT_TIMEOUT_S = 30
+WORKTREE_REMOVE_TIMEOUT_S = 600
 GH_TIMEOUT_S = 60
 MERGED_PR_LOOKBACK = 1000
 PS_TIMEOUT_S = 10
@@ -704,7 +705,7 @@ def remove_worktree(repo: str | Path, path: str, force: bool = False) -> tuple[b
     """Remove one worktree, without force by default. Reports ok plus detail."""
     args = ["worktree", "remove"] + (["--force"] if force else []) + [path]
     try:
-        proc = _run_git(repo, *args)
+        proc = _run_git(repo, *args, timeout=WORKTREE_REMOVE_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired):
         return False, "git worktree remove did not finish"
     if proc.returncode != 0:
