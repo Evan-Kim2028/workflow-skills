@@ -74,8 +74,8 @@ regenerable artifact folders (.venv, node_modules, tool caches) from the
 worktrees that remain. A worktree counts as untouched when no source
 file in it changed inside --artifact-age (default 24h). --purge-age is the
 owner's idle cutoff: past it a worktree goes even when its branch never
-merged and its tree is dirty. The branch is kept and a dirty tree is
-archived under <state>/wt-salvage/ before removal. When free space
+merged. The branch is kept. A worktree with uncommitted or new files, or
+detached commits no branch or remote holds, is never removed. When free space
 on the volume is below --pressure-pct (default 12%), the artifact age
 drops to --pressure-age (default 6h) and the run says so. A worktree
 with a live process inside it is never touched, and nothing git tracks
