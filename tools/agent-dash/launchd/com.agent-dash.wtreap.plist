@@ -9,8 +9,8 @@
   which finds every git main checkout up to depth 2 under that root that has
   linked worktrees and sweeps each one with the same flags: it reaps merged
   lanes, purges
-  any lane idle past ‑‑purge-age by removing its worktree (keeping its branch
-  and archiving an uncommitted tree), and deletes stale regenerable artifact
+  any lane idle past ‑‑purge-age by removing its worktree (keeping its branch,
+  and keeping any lane with uncommitted or new files), and deletes stale regenerable artifact
   folders (.venv, node_modules, tool caches) from the worktrees that remain. ‑‑daily-maintenance adds
   `uv cache prune`, at most once per 24h.
 

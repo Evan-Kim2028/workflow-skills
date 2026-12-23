@@ -193,31 +193,87 @@ class ReapDecisionsTest(unittest.TestCase):
         )
         self.assertTrue(Path(path).exists())
 
-    def test_purge_age_removes_a_dirty_unmerged_lane(self):
-        """Past --purge-age a lane goes even when it never merged and is dirty."""
+    def _purge(self, repo, path):
+        """Collect and apply with every lane past the purge age; returns this lane's row."""
+        make_old(path, hours=6)
+        top, rows = worktrees.collect(
+            str(repo), worktrees.DEFAULT_MIN_AGE_S, set(), time.time(), 4 * 3600.0
+        )
+        real = os.path.realpath(path)
+        return rows_by_path(worktrees.apply_reaps(top, rows, False))[real]
+
+    def _assert_kept(self, path, row, reason):
+        self.assertEqual(row["decision"], "keep")
+        self.assertIn(reason, row["reason"])
+        self.assertTrue(Path(path).exists())
+
+    def test_purge_age_removes_a_clean_unmerged_lane_and_keeps_its_branch(self):
         repo = self._repo()
         path = add_worktree(repo, "wt", "lane-abandoned")
         commit_in(path, "lane.txt")
-        (Path(path) / "dirty.txt").write_text("uncommitted\n")
-        make_old(path, hours=6)
-        archive = Path(tempfile.mkdtemp())
-        self.addCleanup(subprocess.run, ["rm", "-rf", str(archive)], check=False)
-        with mock.patch.object(worktrees, "salvage", wraps=worktrees.salvage) as spy:
-            with mock.patch("dash.dataroot.state_dir", return_value=archive):
-                top, rows = worktrees.collect(
-                    str(repo), worktrees.DEFAULT_MIN_AGE_S, set(), time.time(), 4 * 3600.0
-                )
-                row = rows_by_path(rows)[os.path.realpath(path)]
-                self.assertEqual(row["decision"], "reap")
-                self.assertTrue(row.get("purge"))
-                rows = worktrees.apply_reaps(top, rows, False)
-            self.assertTrue(spy.called)
+        self.assertEqual(self._purge(repo, path)["decision"], "reap")
         self.assertFalse(Path(path).exists())
-        saved = archive / "wt-salvage"
-        folders = list(saved.rglob("status.txt"))
-        self.assertTrue(folders, "the dirty tree should be archived")
-        self.assertIn("dirty.txt", folders[0].read_text())
         self.assertTrue(git(repo, "branch", "--list", "lane-abandoned").strip())
+
+    def test_purge_age_keeps_a_changed_tracked_file(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-edited")
+        (Path(path) / "base.txt").write_text("edited\n")
+        self._assert_kept(path, self._purge(repo, path), "dirty")
+
+    def test_purge_age_keeps_a_deleted_tracked_file(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-deleted")
+        (Path(path) / "base.txt").unlink()
+        self._assert_kept(path, self._purge(repo, path), "dirty")
+
+    def test_purge_age_keeps_a_new_file(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-new-file")
+        (Path(path) / "new.txt").write_text("new\n")
+        self._assert_kept(path, self._purge(repo, path), "dirty")
+
+    def test_purge_age_removes_a_lane_holding_only_ignored_output(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-build-output")
+        commit_in(path, ".gitignore", "target/\n")
+        (Path(path) / "target").mkdir()
+        (Path(path) / "target" / "out.o").write_text("built\n")
+        self.assertEqual(self._purge(repo, path)["decision"], "reap")
+        self.assertFalse(Path(path).exists())
+
+    def test_purge_age_keeps_detached_commits_no_branch_holds(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-detached")
+        git(path, "checkout", "--detach")
+        commit_in(path, "lane.txt")
+        self._assert_kept(path, self._purge(repo, path), "no branch or remote")
+
+    def test_purge_age_removes_a_detached_lane_whose_commits_are_on_a_branch(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-held")
+        commit_in(path, "lane.txt")
+        git(path, "checkout", "--detach")
+        self.assertEqual(self._purge(repo, path)["decision"], "reap")
+        self.assertFalse(Path(path).exists())
+
+    def test_purge_age_keeps_a_lane_git_cannot_read(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-unreadable")
+        (Path(path) / ".git").write_text("gitdir: /nowhere\n")
+        self._assert_kept(path, self._purge(repo, path), "git status failed")
+
+    def test_work_that_appears_after_the_scan_stops_the_removal(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-late-edit")
+        make_old(path, hours=6)
+        top, rows = worktrees.collect(
+            str(repo), worktrees.DEFAULT_MIN_AGE_S, set(), time.time(), 4 * 3600.0
+        )
+        self.assertEqual(rows_by_path(rows)[os.path.realpath(path)]["decision"], "reap")
+        (Path(path) / "late.txt").write_text("late\n")
+        row = rows_by_path(worktrees.apply_reaps(top, rows, False))[os.path.realpath(path)]
+        self._assert_kept(path, row, "dirty")
 
     def test_purge_age_keeps_a_young_lane(self):
         """--purge-age does not shorten --min-age for a lane written just now."""
@@ -243,21 +299,14 @@ class ReapDecisionsTest(unittest.TestCase):
         self.assertIn("skip list", row["reason"])
 
     def test_purge_age_reaches_the_cli(self):
-        """`worktrees reap --purge-age` reaps a dirty unmerged lane."""
+        """`worktrees reap --purge-age` reaps an unmerged lane."""
         repo = self._repo()
         path = add_worktree(repo, "wt", "lane-cli-purge")
         commit_in(path, "lane.txt")
-        (Path(path) / "dirty.txt").write_text("uncommitted\n")
         make_old(path, hours=8)
-        archive = Path(tempfile.mkdtemp())
-        self.addCleanup(subprocess.run, ["rm", "-rf", str(archive)], check=False)
-        with mock.patch("dash.dataroot.state_dir", return_value=archive):
-            self.assertEqual(
-                cmd_worktrees(
-                    ["reap", "--repo", str(repo), "--purge-age", "4h", "--apply"]
-                ),
-                0,
-            )
+        self.assertEqual(
+            cmd_worktrees(["reap", "--repo", str(repo), "--purge-age", "4h", "--apply"]), 0
+        )
         self.assertFalse(Path(path).exists())
 
     def test_reap_reports_the_disk_delta_not_only_apparent_size(self):

@@ -6,10 +6,11 @@ no live process sitting in it or naming it, older than the minimum age, and abse
 skip list. Dry-run by default; nothing is removed without ``--apply``.
 
 ``--purge-age`` is the owner's override for lanes nobody came back to: past
-that idle cutoff a worktree is removed whether or not its branch merged and
-whether or not the tree is clean. The branch survives, and an uncommitted
-tree is archived under ``<state>/wt-salvage/`` first. Busy, locked, skipped,
-release and main-checkout entries are still kept.
+that idle cutoff a worktree is removed whether or not its branch merged. The
+branch survives. A worktree with work that removal would lose is kept however
+long it sat idle: changed or deleted tracked files, new files git does not
+ignore, detached commits no branch or remote holds, or a state git cannot
+read. Busy, locked, skipped, release and main-checkout entries are still kept.
 
 Merged means the branch tip is an ancestor of the main ref and the
 tip sits off the main ref first-parent line, so a worktree created fresh
@@ -62,11 +63,10 @@ clean status, branch merged into origin/main with a real contribution
 cwd or command line points at it, older than --min-age (default 3h, the
 worker timeout), and not on the skip list. Durations look like 30s, 90m, 3h, 2d, or bare seconds.
 
---purge-age overrides the merge and clean guards: a worktree idle past
-that cutoff is removed even when its branch never merged or the tree is
-dirty. The branch is kept, and an uncommitted tree is archived under
-<state>/wt-salvage/ first. Busy, locked, skipped, release and main
-entries are still kept.
+--purge-age overrides the merge guard: a worktree idle past that cutoff is
+removed even when its branch never merged. The branch is kept. Worktrees with
+uncommitted or new files, or detached commits no branch or remote holds, stay,
+as do busy, locked, skipped, release and main entries.
 
 `janitor` runs the same reap, then deletes stale regenerable artifact
 folders (.venv, node_modules, tool caches) from the worktrees that
@@ -252,6 +252,27 @@ def is_clean(path: str) -> tuple[bool, str]:
     if (proc.stdout or "").strip():
         return False, "dirty worktree with uncommitted changes"
     return True, ""
+
+
+def unsaved_work(path: str) -> str:
+    """Why removing this worktree would lose work, or empty when it would not."""
+    clean, grime = is_clean(path)
+    if not clean:
+        return grime
+    try:
+        attached = _run_git(path, "symbolic-ref", "--quiet", "HEAD")
+        if attached.returncode == 0:
+            return ""
+        orphans = _run_git(
+            path, "rev-list", "--max-count=1", "HEAD", "--not", "--branches", "--remotes"
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "commit check did not finish"
+    if orphans.returncode != 0:
+        return "commit check failed"
+    if (orphans.stdout or "").strip():
+        return "detached commits are on no branch or remote"
+    return ""
 
 
 def branch_tip(repo: str | Path, branch: str) -> str | None:
@@ -642,9 +663,8 @@ def decide(
     """One decision row for a worktree entry. Keeps on any doubt.
 
     ``purge_age_s`` is the owner's idle cutoff: past it a worktree goes whether or not its branch
-    merged and whether or not the tree is clean. The branch is kept, and the caller archives an
-    uncommitted tree before removing it. Busy, locked, skipped, release and main entries still
-    stay.
+    merged. The branch is kept. Unsaved work, busy, locked, skipped, release and main entries
+    still stay.
     """
     path = entry.get("path", "")
     branch = entry.get("branch")
@@ -677,14 +697,14 @@ def decide(
     if age is None:
         row["reason"] = "worktree age is unknown"
         return row
+    unsaved = unsaved_work(path)
+    if unsaved:
+        row["reason"] = unsaved
+        return row
     if purge_age_s is not None and age >= purge_age_s:
         row["decision"] = "reap"
         row["purge"] = True
-        row["reason"] = "idle past the purge age (branch kept, uncommitted tree archived)"
-        return row
-    clean, grime = is_clean(path)
-    if not clean:
-        row["reason"] = grime
+        row["reason"] = "idle past the purge age (branch kept)"
         return row
     if age < min_age_s:
         row["reason"] = "younger than the minimum age"
@@ -712,30 +732,6 @@ def remove_worktree(repo: str | Path, path: str, force: bool = False) -> tuple[b
         detail = (proc.stderr or "").strip().splitlines()
         return False, "git worktree remove refused: " + (detail[0] if detail else "unknown error")
     return True, "worktree removed"
-
-
-def salvage(path: str, root: Path | None = None) -> str | None:
-    """Write an uncommitted worktree's state under the state dir. Returns the folder."""
-    if root is None:
-        from dash import dataroot
-
-        root = dataroot.state_dir() / "wt-salvage" / time.strftime("%Y%m%d-%H%M%S")
-    target = Path(root) / (os.path.basename(path) or "worktree")
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-        files = (
-            ("status.txt", ("status", "--porcelain=v1", "--untracked-files=all")),
-            ("head.txt", ("rev-parse", "HEAD")),
-            ("branch.txt", ("rev-parse", "--abbrev-ref", "HEAD")),
-            ("untracked.txt", ("ls-files", "--others", "--exclude-standard")),
-            ("diff.patch", ("diff", "HEAD", "--diff-filter=AMRT")),
-        )
-        for name, git_args in files:
-            proc = _run_git(path, *git_args)
-            (target / name).write_text(proc.stdout or "")
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return str(target)
 
 
 def delete_branch(repo: str | Path, branch: str) -> tuple[bool, str]:
@@ -787,14 +783,12 @@ def apply_reaps(top: str, rows: list[dict], dry_run: bool) -> list[dict]:
             continue
         if not row.get("bytes"):
             row["bytes"] = path_size_bytes(row["path"])
-        if row.get("purge"):
-            clean, _ = is_clean(row["path"])
-            if not clean:
-                saved = salvage(row["path"])
-                row["salvaged"] = saved or "archive failed"
-            ok, detail = remove_worktree(top, row["path"], force=True)
-        else:
-            ok, detail = remove_worktree(top, row["path"])
+        unsaved = unsaved_work(row["path"])
+        if unsaved:
+            row["decision"] = "keep"
+            row["reason"] = unsaved
+            continue
+        ok, detail = remove_worktree(top, row["path"])
         if not ok:
             row["decision"] = "keep"
             row["reason"] = detail
@@ -808,8 +802,6 @@ def apply_reaps(top: str, rows: list[dict], dry_run: bool) -> list[dict]:
             row["reason"] = "removed worktree and deleted branch"
         else:
             row["reason"] = "removed worktree; " + gone
-        if row.get("salvaged"):
-            row["reason"] += "; uncommitted tree archived at " + str(row["salvaged"])
     return rows
 
 
