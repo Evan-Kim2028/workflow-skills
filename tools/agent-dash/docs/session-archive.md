@@ -130,7 +130,9 @@ same names.
 
 A pack **never replaces** an existing archive file. The sequence starts at
 `0` and the next free number is used, so a later partial or changed pack
-can never destroy an earlier complete archive. The manifest record lists
+can never destroy an earlier complete archive. A retry
+of unchanged content reuses the archive its failed attempt packed, and after
+three failures it is tried once a day. The manifest record lists
 every archive for the unit under `archives` (`seq`, `path`, `bytes`,
 `members`); the newest verified one is current (`archive`, `archive_bytes`,
 `members`). Old versions are kept forever, like every other archive.

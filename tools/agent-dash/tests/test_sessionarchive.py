@@ -1273,6 +1273,59 @@ class ReviewRegressionTest(Base):
         self.assertEqual(rec2["lines"], 3)
         self.assertEqual(sa.count_uniq_rows(client, unit2.uid, rec2["rev"]), 3)
 
+    def _grown_after_archive(self):
+        path = write(self.home / "pi" / "proj" / "a.jsonl", '{"type":"session"}\n')
+        age(path, 20)
+        dest, client = self.home / "dest", FakeClient()
+        self.archive_unit(self.unit("pi", self.home / "pi"), dest, client)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write('{"type":"message"}\n')
+        age(path, 20)
+        return self.unit("pi", self.home / "pi"), dest, client
+
+    def _pass(self, unit, dest, client, now=None):
+        with open(os.devnull, "w") as out:
+            return sa.apply_pass(
+                [unit], self._cfg(dest), client, sa.Manifest(dest / "state"), dest, set(), out,
+                no_reclaim=True, limit=None, max_minutes=90.0, now=now or time.time(),
+            )
+
+    def _copies(self, dest):
+        return len(list((dest / "archive").rglob("*.tar.zst")))
+
+    def test_a_unit_that_never_verifies_is_packed_once(self):
+        unit, dest, _client = self._grown_after_archive()
+        for _ in range(3):
+            self.assertEqual(self._pass(unit, dest, BadCountClient())["errors"], 1)
+        self.assertEqual(self._copies(dest), 2)
+
+    def test_repeated_failures_wait_a_day_between_tries(self):
+        unit, dest, _client = self._grown_after_archive()
+        for _ in range(3):
+            self._pass(unit, dest, BadCountClient())
+        self.assertEqual(self._pass(unit, dest, BadCountClient())["skipped"], 1)
+        tomorrow = time.time() + 25 * 3600.0
+        self.assertEqual(self._pass(unit, dest, BadCountClient(), now=tomorrow)["errors"], 1)
+
+    def test_a_retry_that_verifies_uses_the_archive_already_packed(self):
+        unit, dest, client = self._grown_after_archive()
+        self._pass(unit, dest, BadCountClient())
+        self.assertEqual(self._pass(unit, dest, client)["errors"], 0)
+        latest = sa.Manifest(dest / "state").latest[unit.uid]
+        self.assertEqual((latest["status"], latest["seq"], latest["lines"]), ("archived", 1, 2))
+        self.assertNotIn("pending_archive", latest)
+        self.assertEqual(self._copies(dest), 2)
+
+    def test_a_failed_post_leaves_no_archive_behind(self):
+        unit, dest, _client = self._grown_after_archive()
+
+        class Down(FakeClient):
+            def insert(self, lines):
+                raise OSError("store is down")
+
+        self.assertEqual(self._pass(unit, dest, Down())["errors"], 1)
+        self.assertEqual(self._copies(dest), 1)
+
     # -- finding 6: append growth works after a rewrite (old rev rows ignored)
     def test_review_f6_append_growth_after_rewrite(self):
         root = self.home / "pi"
