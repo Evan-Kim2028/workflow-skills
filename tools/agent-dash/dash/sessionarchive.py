@@ -2537,10 +2537,12 @@ def _prepare_archive(unit: Unit, prior: dict | None, fp, state_dir: Path) -> tup
     still match this fingerprint.
     """
     reuse = None
-    if prior and prior.get("archive") and _fp_equal(prior.get("members"), fp):
-        path = resolve_stored_path(state_dir, prior.get("archive_rel"), prior["archive"])
-        if os.path.exists(path) and os.path.getsize(path) == int(prior.get("archive_bytes") or -1):
-            reuse = prior
+    for known in (prior or {}, (prior or {}).get("pending_archive") or {}):
+        if not known.get("archive") or not _fp_equal(known.get("members"), fp):
+            continue
+        path = resolve_stored_path(state_dir, known.get("archive_rel"), known["archive"])
+        if os.path.exists(path) and os.path.getsize(path) == int(known.get("archive_bytes") or -1):
+            reuse = known
 
     if reuse is not None:
         records = reuse["members"]
@@ -2589,6 +2591,25 @@ def _prepare_archive(unit: Unit, prior: dict | None, fp, state_dir: Path) -> tup
         }
     )
     return records, archive, seq, archives
+
+
+#: What a retry needs to find the archive an unverified attempt already packed.
+PENDING_ARCHIVE_KEYS = ("archive", "archive_rel", "archive_bytes", "seq", "archives", "members")
+#: After this many failures on unchanged content, retry once per wait instead of every pass.
+FAILURES_BEFORE_WAIT = 3
+FAILURE_WAIT_S = 24 * 3600.0
+
+
+def _waiting_after_failures(prior: dict | None, fp, now: float) -> bool:
+    """True when this exact content keeps failing and was tried recently."""
+    if not prior or prior.get("status") != "error":
+        return False
+    pending = prior.get("pending_archive") or {}
+    return (
+        int(prior.get("failures") or 0) >= FAILURES_BEFORE_WAIT
+        and _fp_equal(pending.get("members"), fp)
+        and now - float(prior.get("ts") or 0) < FAILURE_WAIT_S
+    )
 
 
 def _archived_record(unit: Unit, records: list[dict], archive: Path, seq: int, archives: list,
@@ -2691,9 +2712,15 @@ def stage_unit(unit: Unit, prior: dict | None, cfg: dict, client, state_dir: Pat
     in the store, exactly where a crash in the middle of ``process_unit`` left
     them before; the next run reuses the archive and sees the rows as posted.
     """
+    first_free_seq = next_archive_seq(state_dir, unit)
     records, archive, seq, archives = _prepare_archive(unit, prior, fingerprint(unit), state_dir)
     stats: dict = {}
-    rev, total, sent = insert_unit(unit, records, prior, client, stats)
+    try:
+        rev, total, sent = insert_unit(unit, records, prior, client, stats)
+    except Exception:
+        if seq == first_free_seq:
+            os.remove(archive)
+        raise
     return {
         "unit": unit,
         "rec": _archived_record(unit, records, archive, seq, archives, rev, total, state_dir, stats),
@@ -2767,6 +2794,10 @@ def _record_error(item: dict, reason: str, manifest: Manifest, out) -> None:
     base.setdefault("unit", item["unit"].uid)
     base.setdefault("tool", item["unit"].tool)
     base.setdefault("key", item["unit"].key)
+    earlier = latest.get("pending_archive") or {}
+    same_content = _fp_equal(earlier.get("members"), fingerprint(item["unit"]))
+    base["failures"] = int(latest.get("failures") or 0) + 1 if same_content else 1
+    base["pending_archive"] = {key: rec[key] for key in PENDING_ARCHIVE_KEYS}
     base["status"] = "error"
     base["error"] = reason[:500]
     manifest.write(base)
@@ -2824,9 +2855,12 @@ def apply_pass(
         if _is_open(unit, open_set):
             results["skipped"] += 1
             continue
+        if _waiting_after_failures(prior, fingerprint(unit), now):
+            results["skipped"] += 1
+            continue
         picked += 1
         try:
-            if prior and prior.get("status") in ("archived", "reclaiming"):
+            if prior and (prior.get("status") == "reclaiming" or _settled(unit, manifest)):
                 # Already packed: this pass only re-verifies its rows and maybe
                 # reclaims it, so there is nothing to batch.
                 outcome = process_unit(
