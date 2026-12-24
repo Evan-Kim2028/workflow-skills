@@ -565,7 +565,7 @@ class ReapDecisionsTest(unittest.TestCase):
         top, rows = worktrees.collect(str(repo), worktrees.DEFAULT_MIN_AGE_S, set(), time.time())
         row = rows_by_path(rows)[os.path.realpath(path)]
         self.assertEqual(row["decision"], "keep")
-        self.assertIn("not on origin/main", row["reason"])
+        self.assertIn("on no branch or remote", row["reason"])
         self.assertEqual(
             cmd_worktrees(["reap", "--repo", str(repo), "--min-age", "0s", "--apply"]),
             0,
