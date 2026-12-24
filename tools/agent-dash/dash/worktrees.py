@@ -12,6 +12,9 @@ long it sat idle: changed or deleted tracked files, new files git does not
 ignore, detached commits no branch or remote holds, or a state git cannot
 read. Busy, locked, skipped, release and main-checkout entries are still kept.
 
+A locked worktree is kept, with one exception: once its exact commit has merged and
+it has sat clean for six hours, the forgotten lock no longer protects it.
+
 Merged means the branch tip is an ancestor of the main ref and the
 tip sits off the main ref first-parent line, so a worktree created fresh
 from the main ref with no commits of its own is kept even though its tip
@@ -68,6 +71,9 @@ removed even when its branch never merged. The branch is kept. Worktrees with
 uncommitted or new files, or detached commits no branch or remote holds, stay,
 as do busy, locked, skipped, release and main entries.
 
+A lock is honoured until the worktree's exact commit has merged and it has been
+clean and idle for 6h. After that it is unlocked and removed like any other.
+
 `janitor` runs the same reap, then deletes stale regenerable artifact
 folders (.venv, node_modules, tool caches) from the worktrees that
 remain. See `worktrees janitor --help` for its guards.
@@ -75,6 +81,7 @@ remain. See `worktrees janitor --help` for its guards.
 
 MAIN_REF = "origin/main"
 DEFAULT_MIN_AGE_S = 3.0 * 3600.0
+LOCKED_MERGED_IDLE_S = 6.0 * 3600.0
 GIT_TIMEOUT_S = 30
 WORKTREE_REMOVE_TIMEOUT_S = 600
 GH_TIMEOUT_S = 60
@@ -146,7 +153,13 @@ def list_worktrees(repo: str | Path) -> list[dict]:
                 "head": None,
                 "bare": False,
                 "detached": False,
+                "locked": False,
+                "lock_reason": "",
             }
+        elif line == "locked" or line.startswith("locked "):
+            if current is not None:
+                current["locked"] = True
+                current["lock_reason"] = line[len("locked"):].strip()
         elif line.startswith("HEAD "):
             if current is not None:
                 current["head"] = line[len("HEAD "):].strip() or None
@@ -341,6 +354,37 @@ def merged_pr_heads(repo: str | Path) -> frozenset[str]:
         heads = frozenset()
     _MERGED_HEADS[key] = heads
     return heads
+
+
+def merged_pr_has_tip(repo: str | Path, branch: str, tip: str) -> bool:
+    """True when a merged pull request from ``branch`` ended at exactly ``tip``."""
+    try:
+        proc = subprocess.run(
+            ["gh", "pr", "list", "--state", "merged", "--head", branch, "--json", "headRefOid"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=GH_TIMEOUT_S,
+            cwd=str(repo),
+        )
+        payload = json.loads(proc.stdout or "[]") if proc.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    return isinstance(payload, list) and any(
+        isinstance(item, dict) and item.get("headRefOid") == tip for item in payload
+    )
+
+
+def lock_outlived_merge(repo: str | Path, entry: dict, age_s: float) -> bool:
+    """True when a locked worktree's own commit has merged and nobody touched it for hours."""
+    branch, tip = entry.get("branch"), entry.get("head")
+    if not branch or not tip or age_s < LOCKED_MERGED_IDLE_S:
+        return False
+    if is_ancestor(repo, tip):
+        line = first_parent_set(repo)
+        if line is not None and tip not in line:
+            return True
+    return merged_pr_has_tip(repo, branch, tip)
 
 
 def gh_pr_merged(repo: str | Path, branch: str) -> bool:
@@ -701,6 +745,15 @@ def decide(
     if unsaved:
         row["reason"] = unsaved
         return row
+    if entry.get("locked"):
+        if not lock_outlived_merge(repo, entry, age):
+            row["reason"] = "locked: " + (entry.get("lock_reason") or "no reason given")
+            return row
+        row["decision"] = "reap"
+        row["locked"] = True
+        row["lock_reason"] = entry.get("lock_reason") or ""
+        row["reason"] = "merged, clean and idle; the lock outlived the merge"
+        return row
     if purge_age_s is not None and age >= purge_age_s:
         row["decision"] = "reap"
         row["purge"] = True
@@ -732,6 +785,23 @@ def remove_worktree(repo: str | Path, path: str, force: bool = False) -> tuple[b
         detail = (proc.stderr or "").strip().splitlines()
         return False, "git worktree remove refused: " + (detail[0] if detail else "unknown error")
     return True, "worktree removed"
+
+
+def remove_locked_worktree(repo: str | Path, path: str, lock_reason: str) -> tuple[bool, str]:
+    """Unlock and remove one worktree, putting the lock back when removal fails."""
+    try:
+        unlocked = _run_git(repo, "worktree", "unlock", path)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "git worktree unlock did not finish"
+    if unlocked.returncode != 0:
+        return False, "git worktree unlock refused"
+    ok, detail = remove_worktree(repo, path)
+    if not ok:
+        try:
+            _run_git(repo, "worktree", "lock", "--reason", lock_reason, path)
+        except (OSError, subprocess.TimeoutExpired):
+            detail += "; the lock could not be put back"
+    return ok, detail
 
 
 def delete_branch(repo: str | Path, branch: str) -> tuple[bool, str]:
@@ -788,7 +858,10 @@ def apply_reaps(top: str, rows: list[dict], dry_run: bool) -> list[dict]:
             row["decision"] = "keep"
             row["reason"] = unsaved
             continue
-        ok, detail = remove_worktree(top, row["path"])
+        if row.get("locked"):
+            ok, detail = remove_locked_worktree(top, row["path"], row["lock_reason"])
+        else:
+            ok, detail = remove_worktree(top, row["path"])
         if not ok:
             row["decision"] = "keep"
             row["reason"] = detail
