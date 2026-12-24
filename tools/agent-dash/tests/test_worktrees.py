@@ -298,6 +298,67 @@ class ReapDecisionsTest(unittest.TestCase):
         self.assertEqual(row["decision"], "keep")
         self.assertIn("skip list", row["reason"])
 
+    def _locked_lane(self, merged, hours=7):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-locked")
+        commit_in(path, "lane.txt")
+        if merged:
+            merge_into_main(repo, "lane-locked")
+        git(repo, "worktree", "lock", "--reason", "PR pending", str(path))
+        make_old(path, hours=hours)
+        return repo, path
+
+    def _sweep(self, repo, path):
+        top, rows = worktrees.collect(str(repo), 7200, set(), time.time(), 7200)
+        worktrees.apply_reaps(top, rows, dry_run=False)
+        return rows_by_path(rows)[os.path.realpath(path)]
+
+    def test_a_lock_that_outlived_the_merge_does_not_keep_the_lane(self):
+        repo, path = self._locked_lane(merged=True)
+        self._sweep(repo, path)
+        self.assertFalse(path.exists())
+
+    def test_a_squash_merged_pull_request_releases_the_lock(self):
+        repo, path = self._locked_lane(merged=False)
+        with mock.patch.object(worktrees, "merged_pr_has_tip", return_value=True):
+            self._sweep(repo, path)
+        self.assertFalse(path.exists())
+        self.assertTrue(git(repo, "rev-parse", "--verify", "lane-locked"))
+
+    def test_a_locked_unmerged_lane_is_kept_past_the_purge_age(self):
+        repo, path = self._locked_lane(merged=False, hours=72)
+        with mock.patch.object(worktrees, "merged_pr_has_tip", return_value=False):
+            row = self._sweep(repo, path)
+        self.assertEqual(row["reason"], "locked: PR pending")
+        self.assertTrue(path.exists())
+
+    def test_a_locked_merged_lane_is_kept_until_it_sits_idle(self):
+        repo, path = self._locked_lane(merged=True, hours=3)
+        self.assertEqual(self._sweep(repo, path)["decision"], "keep")
+        self.assertTrue(path.exists())
+
+    def test_a_locked_merged_lane_with_a_new_file_is_kept(self):
+        repo, path = self._locked_lane(merged=True)
+        (path / "notes.txt").write_text("unsaved")
+        make_old(path, hours=7)
+        self.assertEqual(self._sweep(repo, path)["decision"], "keep")
+        self.assertTrue(path.exists())
+
+    def test_a_failed_removal_puts_the_lock_back(self):
+        repo, path = self._locked_lane(merged=True)
+        with mock.patch.object(worktrees, "remove_worktree", return_value=(False, "refused")):
+            self._sweep(repo, path)
+        self.assertIn("locked PR pending", git(repo, "worktree", "list", "--porcelain"))
+
+    def test_only_a_pull_request_merged_at_this_exact_commit_counts(self):
+        with self._gh_heads('[{"headRefOid": "aaa"}]'):
+            self.assertTrue(worktrees.merged_pr_has_tip("/repo/x", "lane", "aaa"))
+            self.assertFalse(worktrees.merged_pr_has_tip("/repo/x", "lane", "bbb"))
+
+    def _gh_heads(self, stdout):
+        answer = subprocess.CompletedProcess(args=["gh"], returncode=0, stdout=stdout, stderr="")
+        return mock.patch.object(worktrees.subprocess, "run", return_value=answer)
+
     def test_purge_age_reaches_the_cli(self):
         """`worktrees reap --purge-age` reaps an unmerged lane."""
         repo = self._repo()
