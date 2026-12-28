@@ -261,6 +261,17 @@ class JanitorTest(unittest.TestCase):
         self.assertEqual(answer_field(text, "pressure"), "1")
         self.assertEqual(answer_field(text, "artifact_age"), str(int(wtjanitor.DEFAULT_PRESSURE_AGE_S)) + "s")
 
+    def test_kept_worktrees_are_counted_by_reason(self):
+        repo = self._repo()
+        for name, note in (("one", "a"), ("two", "b")):
+            path = add_worktree(repo, name, "lane-" + name)
+            (Path(path) / "note.md").write_text(note)
+        top = worktrees.toplevel_of(repo)
+        _, rows = worktrees.collect(top, 0.0, set(), time.time(), 0.0)
+        labels = [wtjanitor.kept_label(row) for row in rows if row["decision"] == "keep"]
+        self.assertEqual(labels.count("dirty worktree with uncommitted changes"), 2)
+        self.assertEqual(wtjanitor.kept_label({"reason": "git status failed: x"}), "git status failed")
+
     def test_dry_run_deletes_nothing_and_reports_projection(self):
         """Without --apply the venv stays and the ANSWER line projects the bytes."""
         repo = self._repo()
@@ -525,7 +536,7 @@ class DiscoverJanitorTest(unittest.TestCase):
         self.assertIn("--discover __HOME__/Documents/projects", arguments)
         self.assertIn("--min-age 2h", arguments)
         self.assertIn("--purge-age 2h", arguments)
-        self.assertIn("--apply-cooldown 1h", arguments)
+        self.assertIn("--apply-cooldown 45m", arguments)
         self.assertIn("--unmarked-age 24h", arguments)
         self.assertNotIn("__REPOS__", arguments)
 

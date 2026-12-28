@@ -242,6 +242,38 @@ class ReapDecisionsTest(unittest.TestCase):
         self.assertEqual(self._purge(repo, path)["decision"], "reap")
         self.assertFalse(Path(path).exists())
 
+    def _cargo_folder(self, path):
+        build = Path(path) / "services" / "target"
+        build.mkdir(parents=True)
+        (Path(path) / "services" / "Cargo.toml").write_text("[workspace]\n")
+        git(path, "add", "services/Cargo.toml")
+        git(path, "commit", "-m", "crate")
+        (build / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        (build / ".rustc_info.json").write_text("{}")
+        return build
+
+    def test_purge_age_removes_a_lane_whose_only_untracked_folder_is_cargo_output(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-cargo")
+        self._cargo_folder(path)
+        self.assertEqual(self._purge(repo, path)["decision"], "reap")
+        self.assertFalse(Path(path).exists())
+
+    def test_purge_age_keeps_cargo_output_and_the_new_file_beside_it(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-cargo-note")
+        build = self._cargo_folder(path)
+        (Path(path) / "note.md").write_text("unsaved\n")
+        self._assert_kept(path, self._purge(repo, path), "dirty")
+        self.assertTrue(build.exists())
+
+    def test_purge_age_keeps_an_untracked_target_folder_cargo_did_not_make(self):
+        repo = self._repo()
+        path = add_worktree(repo, "wt", "lane-plain-target")
+        (Path(path) / "target").mkdir()
+        (Path(path) / "target" / "notes.md").write_text("mine\n")
+        self._assert_kept(path, self._purge(repo, path), "dirty")
+
     def test_purge_age_keeps_detached_commits_no_branch_holds(self):
         repo = self._repo()
         path = add_worktree(repo, "wt", "lane-detached")
