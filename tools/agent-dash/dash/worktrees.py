@@ -10,7 +10,7 @@ that idle cutoff a worktree is removed whether or not its branch merged. The
 branch survives. A worktree with work that removal would lose is kept however
 long it sat idle: changed or deleted tracked files, new files git does not
 ignore, detached commits no branch or remote holds, or a state git cannot
-read. Busy, locked, skipped, release and main-checkout entries are still kept.
+read. An untracked cargo build folder is rebuildable, so it does not count as work. Busy, locked, skipped, release and main-checkout entries are still kept.
 
 A locked worktree is kept, with one exception: once its exact commit has merged and
 it has sat clean for six hours, the forgotten lock no longer protects it.
@@ -83,6 +83,7 @@ MAIN_REF = "origin/main"
 DEFAULT_MIN_AGE_S = 3.0 * 3600.0
 LOCKED_MERGED_IDLE_S = 6.0 * 3600.0
 GIT_TIMEOUT_S = 30
+STATUS_TIMEOUT_S = 180
 WORKTREE_REMOVE_TIMEOUT_S = 600
 GH_TIMEOUT_S = 60
 MERGED_PR_LOOKBACK = 1000
@@ -247,24 +248,57 @@ def worktree_age_s(path: str, now: float | None = None) -> float | None:
     return moment - stamp
 
 
-def is_clean(path: str) -> tuple[bool, str]:
-    """True with an empty note when the worktree has no changes at all."""
+def is_cargo_output(folder: str) -> bool:
+    """True for a real folder that cargo itself marked as a rebuildable build folder."""
+    return (
+        os.path.isdir(folder)
+        and not os.path.islink(folder)
+        and os.path.isfile(os.path.join(folder, "CACHEDIR.TAG"))
+        and os.path.isfile(os.path.join(folder, ".rustc_info.json"))
+    )
+
+
+def scan_changes(path: str) -> tuple[list[str], str]:
+    """Untracked cargo build folders, plus why the worktree holds other changes (empty when none)."""
     try:
         proc = subprocess.run(
-            ["git", "-C", path, "status", "--porcelain=v1", "--untracked-files=all"],
+            ["git", "-C", path, "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
             check=False,
             capture_output=True,
             text=True,
-            timeout=GIT_TIMEOUT_S,
+            timeout=STATUS_TIMEOUT_S,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False, "git status did not finish"
+        return [], "git status did not finish"
     if proc.returncode != 0:
         detail = (proc.stderr or "").strip().splitlines()
-        return False, "git status failed: " + (detail[0] if detail else "unknown error")
-    if (proc.stdout or "").strip():
-        return False, "dirty worktree with uncommitted changes"
-    return True, ""
+        return [], "git status failed: " + (detail[0] if detail else "unknown error")
+    builds: list[str] = []
+    for item in (proc.stdout or "").split("\0"):
+        if not item:
+            continue
+        folder = os.path.join(path, item[3:].rstrip("/"))
+        if item.startswith("?? ") and item.endswith("/") and is_cargo_output(folder):
+            builds.append(folder)
+        else:
+            return [], "dirty worktree with uncommitted changes"
+    return builds, ""
+
+
+def is_clean(path: str) -> tuple[bool, str]:
+    """True with an empty note when the worktree holds nothing but rebuildable cargo output."""
+    grime = scan_changes(path)[1]
+    return not grime, grime
+
+
+def remove_build_folders(path: str) -> bool:
+    """Delete untracked cargo build folders, which git worktree remove would refuse over."""
+    builds, grime = scan_changes(path)
+    if grime:
+        return False
+    for folder in builds:
+        shutil.rmtree(folder, ignore_errors=True)
+    return not any(os.path.lexists(folder) for folder in builds)
 
 
 def unsaved_work(path: str) -> str:
@@ -857,6 +891,10 @@ def apply_reaps(top: str, rows: list[dict], dry_run: bool) -> list[dict]:
         if unsaved:
             row["decision"] = "keep"
             row["reason"] = unsaved
+            continue
+        if not remove_build_folders(row["path"]):
+            row["decision"] = "keep"
+            row["reason"] = "build folder could not be removed"
             continue
         if row.get("locked"):
             ok, detail = remove_locked_worktree(top, row["path"], row["lock_reason"])

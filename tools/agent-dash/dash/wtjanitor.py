@@ -48,6 +48,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -82,9 +83,9 @@ with a live process inside it is never touched, and nothing git tracks
 is ever deleted. --skip takes a path or a branch name; skipping either
 keeps the worktree and its artifacts. --apply-cooldown <dur> turns an
 --apply run into a dry run when the previous --apply run on that
-checkout is younger than <dur>; the scheduled launchd job passes 1h,
-matching its hourly interval, so a run right after load cannot delete
-a second time. --daily-maintenance
+checkout is younger than <dur>; the scheduled launchd job passes 45m,
+shorter than its hourly interval, so a run right after load cannot
+delete a second time and a normal hourly run is never skipped. --daily-maintenance
 adds `uv cache prune`, at most once per 24h.
 
 --discover <root> repeats the sweep for every git main checkout found
@@ -700,6 +701,11 @@ def _sum_counts(payloads: list[dict]) -> dict:
     return totals
 
 
+def kept_label(row: dict) -> str:
+    """Why one worktree stayed, without the part that differs per worktree."""
+    return str(row.get("reason") or "no reason recorded").split(":", 1)[0]
+
+
 def _janitor_sweep(top, *, apply, json_mode, daily, min_age_s, purge_age_s,
                    artifact_age_s, pressure_age_s, pressure_pct, cooldown_s,
                    state_target, skips, now):
@@ -735,6 +741,9 @@ def _janitor_sweep(top, *, apply, json_mode, daily, min_age_s, purge_age_s,
     for row in reaped:
         verb = "would reap" if dry_run else "reaped"
         lines.append("%s %s %s (%s)" % (verb, row["path"], _human_bytes(row.get("bytes", 0)), row.get("reason", "")))
+
+    kept = Counter(kept_label(row) for row in rows if row.get("decision") != "reap")
+    lines.extend("kept %d: %s" % (count, label) for label, count in kept.most_common())
 
     remaining = [
         row
